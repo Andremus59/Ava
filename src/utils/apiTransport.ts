@@ -1,0 +1,912 @@
+import {
+  GoogleGenAI,
+  Modality,
+  ThinkingLevel,
+  Type,
+  type LiveServerMessage,
+} from "@google/genai";
+import type {
+  CompanionLanguage,
+  SearchEntryPointChip,
+  VoiceName,
+  WebSearchSource,
+} from "../types/companion";
+import { performClientFallbackWebSearch } from "./clientWebSearch";
+
+declare const process:
+  | {
+      env?: {
+        GEMINI_API_KEY?: string;
+        API_KEY?: string;
+      };
+    }
+  | undefined;
+
+export function isFileProtocol(): boolean {
+  return typeof window !== "undefined" && window.location.protocol === "file:";
+}
+
+export function getApiBaseUrl(): string {
+  const raw = import.meta.env.VITE_API_BASE_URL;
+  if (typeof raw !== "string") return "";
+  return raw.trim().replace(/\/+$/, "");
+}
+
+export function buildApiUrl(path: string): string {
+  const base = getApiBaseUrl();
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return base ? `${base}${normalizedPath}` : normalizedPath;
+}
+
+export function buildLiveWsUrl(): string {
+  const base = getApiBaseUrl();
+  if (base) {
+    const wsBase = base.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+    return `${wsBase}/ws/live`;
+  }
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.host}/ws/live`;
+}
+
+export function getClientGeminiApiKey(): string {
+  const fromVite = import.meta.env.VITE_GEMINI_API_KEY;
+  const fromProcess =
+    typeof process !== "undefined"
+      ? process?.env?.GEMINI_API_KEY || process?.env?.API_KEY
+      : undefined;
+  const candidate = String(fromVite || fromProcess || "").trim();
+  if (
+    !candidate ||
+    candidate === "MY_GEMINI_API_KEY" ||
+    candidate === "undefined" ||
+    candidate === "null"
+  ) {
+    return "";
+  }
+  return candidate;
+}
+
+/**
+ * In web/server mode (http:// or https://, or when VITE_API_BASE_URL is configured),
+ * all requests route through the Express backend (/api/* and /ws/live).
+ * In standalone Electron file:// builds without a backend URL, falls back cleanly
+ * to direct browser-side @google/genai calls using VITE_GEMINI_API_KEY / process.env.GEMINI_API_KEY.
+ */
+export function shouldUseDirectGeminiClient(): boolean {
+  return isFileProtocol() && !getApiBaseUrl();
+}
+
+export function createDirectAiClient(beta = false): GoogleGenAI {
+  const apiKey = getClientGeminiApiKey();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY_MISSING");
+  }
+  return new GoogleGenAI({
+    apiKey,
+    ...(beta ? { apiVersion: "v1beta" } : {}),
+  });
+}
+
+export function formatWebSocketCloseDetail(
+  code?: number,
+  reason?: string,
+  language: CompanionLanguage = "fr"
+): string {
+  const cleanReason = reason?.trim() || "";
+  if (typeof code === "number" && code > 0) {
+    return cleanReason
+      ? `(code ${code} : ${cleanReason})`
+      : `(code ${code})`;
+  }
+  if (cleanReason) {
+    return `(${cleanReason})`;
+  }
+  return language === "en" ? "(no reason provided)" : "(aucun motif fourni)";
+}
+
+export function formatTransportError(
+  err: unknown,
+  language: CompanionLanguage,
+  context: "live" | "chat" | "voice" | "memory" = "chat"
+): string {
+  const isEn = language === "en";
+  const raw = err instanceof Error ? err.message : String(err || "");
+  const lower = raw.toLowerCase();
+
+  if (raw.includes("GEMINI_API_KEY_MISSING") || raw.includes("API_KEY_MISSING")) {
+    return isEn
+      ? "Gemini API key is missing or unconfigured. Add VITE_GEMINI_API_KEY (or GEMINI_API_KEY) to .env before building, or configure your server secret."
+      : "Clé API Gemini absente ou non configurée. Définissez VITE_GEMINI_API_KEY (ou GEMINI_API_KEY) dans .env avant le build, ou configurez la clé serveur.";
+  }
+
+  if (
+    lower.includes("api_key_invalid") ||
+    lower.includes("api key not valid") ||
+    lower.includes("permission_denied") ||
+    lower.includes("403")
+  ) {
+    return isEn
+      ? "Invalid or rejected Gemini API key (403). Check your key configuration and billing/quota."
+      : "Clé API Gemini invalide ou refusée (403). Vérifiez votre clé et vos autorisations API.";
+  }
+
+  if (
+    lower.includes("resource_exhausted") ||
+    lower.includes("429") ||
+    lower.includes("exceeded your current quota")
+  ) {
+    return isEn
+      ? "Gemini API quota temporarily exceeded (429). Please wait a moment and try again."
+      : "Quota Gemini temporairement dépassé (429). Patientez un instant avant de réessayer.";
+  }
+
+  if (
+    lower.includes("failed to fetch") ||
+    lower.includes("networkerror") ||
+    lower.includes("load failed") ||
+    lower.includes("fetch failed")
+  ) {
+    if (isFileProtocol()) {
+      const hasKey = Boolean(getClientGeminiApiKey());
+      return hasKey
+        ? isEn
+          ? "Network error contacting Gemini from Electron (file://). Check your internet connection or VITE_API_BASE_URL."
+          : "Erreur réseau vers l'API Gemini depuis Electron (file://). Vérifiez la connexion internet ou VITE_API_BASE_URL."
+        : isEn
+          ? "Backend unreachable from file:// and no VITE_GEMINI_API_KEY / GEMINI_API_KEY was embedded in the Electron build."
+          : "Serveur /api inaccessible en mode file:// et aucune clé VITE_GEMINI_API_KEY / GEMINI_API_KEY n'a été injectée dans le build Electron.";
+    }
+    return isEn
+      ? `Unable to reach the local backend server (${context}). Check that the server is running on port 3000.`
+      : "Impossible de joindre le serveur local (/api). Vérifiez que le serveur backend est bien démarré.";
+  }
+
+  if (raw.trim()) return raw;
+
+  return isEn
+    ? "An unexpected error occurred while communicating with Gemini."
+    : "Une erreur inattendue est survenue lors de la communication avec Gemini.";
+}
+
+interface DirectChatHistoryTurn {
+  role: "user" | "model";
+  text: string;
+}
+
+interface GroundingMetadataLike {
+  groundingChunks?: Array<{
+    web?: {
+      uri?: string;
+      title?: string;
+      domain?: string;
+    };
+  }>;
+  searchEntryPoint?: {
+    renderedContent?: string;
+  };
+  webSearchQueries?: string[];
+}
+
+function getSafeHostname(uri: string): string {
+  try {
+    return new URL(uri).hostname.replace(/^www\./, "");
+  } catch {
+    return uri;
+  }
+}
+
+export function extractClientGroundingSources(
+  metadata: unknown,
+  existing: WebSearchSource[] = []
+): WebSearchSource[] {
+  if (!metadata || typeof metadata !== "object") return existing;
+  const gm = metadata as GroundingMetadataLike;
+  if (!Array.isArray(gm.groundingChunks)) return existing;
+
+  const seen = new Set(existing.map((s) => s.uri));
+  const merged = [...existing];
+  for (const chunk of gm.groundingChunks) {
+    const uri = chunk?.web?.uri?.trim();
+    if (!uri || (!uri.startsWith("https://") && !uri.startsWith("http://"))) {
+      continue;
+    }
+    if (seen.has(uri)) continue;
+    seen.add(uri);
+    const hostname = getSafeHostname(uri);
+    const rawTitle = chunk?.web?.title?.trim() || "";
+    const explicitDomain = chunk?.web?.domain?.trim() || "";
+    const domain =
+      explicitDomain ||
+      (hostname === "vertexaisearch.cloud.google.com" && rawTitle
+        ? rawTitle
+        : hostname);
+    merged.push({ title: rawTitle || domain || uri, uri, domain });
+    if (merged.length >= 6) break;
+  }
+  return merged;
+}
+
+export function extractClientSearchEntryPoint(
+  metadata: unknown,
+  existing: SearchEntryPointChip[] = []
+): SearchEntryPointChip[] {
+  if (!metadata || typeof metadata !== "object") return existing;
+  const gm = metadata as GroundingMetadataLike;
+  const seen = new Set(existing.map((c) => c.uri));
+  const merged = [...existing];
+  const html = gm.searchEntryPoint?.renderedContent;
+  if (typeof html === "string" && html.trim()) {
+    const matches = [
+      ...html.matchAll(
+        /<a\b[^>]*\bhref=["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi
+      ),
+    ];
+    for (const match of matches) {
+      const uri = match[1]?.trim();
+      const label = (match[2] ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      if (!uri || !label || seen.has(uri)) continue;
+      seen.add(uri);
+      merged.push({ label: label.slice(0, 80), uri });
+      if (merged.length >= 4) break;
+    }
+  }
+  return merged;
+}
+
+let clientSearchCooldownUntil = 0;
+const CLIENT_SEARCH_COOLDOWN_MS = 60_000;
+let clientLastGroundingReasonFr = "";
+let clientLastGroundingReasonEn = "";
+
+function extractClientSearchErrorText(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.message === "string") return rec.message;
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return String(err);
+    }
+  }
+  return String(err || "");
+}
+
+function classifyClientSearchFailure(
+  err: unknown,
+  language: CompanionLanguage
+): { isGroundingQuotaOrTool: boolean; shortReason: string } {
+  const raw = extractClientSearchErrorText(err);
+  const lower = raw.toLowerCase();
+  const isEn = language === "en";
+
+  if (
+    lower.includes("429") ||
+    lower.includes("resource_exhausted") ||
+    lower.includes("quota") ||
+    lower.includes("exceeded your current quota")
+  ) {
+    clientLastGroundingReasonFr = "quota Gemini Google Search dépassé (429)";
+    clientLastGroundingReasonEn = "Gemini Google Search quota exceeded (429)";
+    return {
+      isGroundingQuotaOrTool: true,
+      shortReason: isEn
+        ? clientLastGroundingReasonEn
+        : clientLastGroundingReasonFr,
+    };
+  }
+  if (
+    lower.includes("403") ||
+    lower.includes("permission_denied") ||
+    lower.includes("api_key")
+  ) {
+    return {
+      isGroundingQuotaOrTool: true,
+      shortReason: isEn
+        ? "API key rejected or missing Search permission (403)"
+        : "clé API refusée ou sans accès Google Search (403)",
+    };
+  }
+  if (
+    lower.includes("google_search") ||
+    lower.includes("googlesearch") ||
+    lower.includes("grounding") ||
+    lower.includes("unsupported") ||
+    lower.includes("not supported") ||
+    lower.includes("invalid_argument")
+  ) {
+    return {
+      isGroundingQuotaOrTool: true,
+      shortReason: isEn
+        ? "Google Search grounding unsupported on this API configuration"
+        : "outil Google Search non supporté sur cette configuration API",
+    };
+  }
+  if (
+    lower.includes("failed to fetch") ||
+    lower.includes("networkerror") ||
+    lower.includes("load failed")
+  ) {
+    return {
+      isGroundingQuotaOrTool: false,
+      shortReason: isEn
+        ? "network/CORS request blocked"
+        : "requête réseau bloquée ou hors ligne",
+    };
+  }
+  return {
+    isGroundingQuotaOrTool: false,
+    shortReason: raw.slice(0, 120) || (isEn ? "unknown error" : "erreur inconnue"),
+  };
+}
+
+function formatDirectSearchUnavailableNotice(
+  language: CompanionLanguage,
+  nativeReason?: string,
+  fallbackDetail?: string
+): string {
+  const isEn = language === "en";
+  const reasonPart =
+    nativeReason ||
+    (isEn ? clientLastGroundingReasonEn : clientLastGroundingReasonFr) ||
+    (isEn ? "Google Search grounding unavailable" : "Google Search indisponible");
+
+  const extraPart = fallbackDetail
+    ? isEn
+      ? ` Direct fallback detail: ${fallbackDetail}.`
+      : ` Détail du repli web : ${fallbackDetail}.`
+    : isEn
+      ? " Direct Electron/file:// fallback (Open-Meteo/Wikipedia/Wikinews) also returned no reachable results — check internet access or set VITE_API_BASE_URL."
+      : " Le repli web direct sous Electron (file://) n'a trouvé aucun résultat joignable (vérifiez internet ou démarrez le serveur local /api).";
+
+  return isEn
+    ? `Web search could not retrieve results (${reasonPart}).${extraPart}`
+    : `Recherche web impossible pour ce tour (${reasonPart}).${extraPart}`;
+}
+
+export async function runClientWebSearchForDirectMode(
+  query: string,
+  language: CompanionLanguage
+): Promise<{
+  hasResults: boolean;
+  contextBlock: string;
+  sources: WebSearchSource[];
+  searchEntryPoint: SearchEntryPointChip[];
+  notice?: string;
+}> {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    return {
+      hasResults: false,
+      contextBlock: "",
+      sources: [],
+      searchEntryPoint: [],
+    };
+  }
+
+  let nativeReason: string | undefined;
+
+  if (Date.now() >= clientSearchCooldownUntil) {
+    try {
+      const searchAi = createDirectAiClient(false);
+      const groundingRes = await searchAi.models.generateContent({
+        model: "gemini-3.1-flash-lite",
+        contents: trimmed,
+        config: {
+          systemInstruction:
+            language === "en"
+              ? "Return a concise factual summary of verified web search results with current dates/figures. Do not include URLs or markdown bullets."
+              : "Retourne un résumé factuel concis des résultats web vérifiés avec dates et chiffres à jour. N'inclus pas d'URLs ni de puces markdown.",
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          tools: [{ googleSearch: {} }],
+        },
+      });
+      const gm = groundingRes.candidates?.[0]?.groundingMetadata;
+      const sources = extractClientGroundingSources(gm);
+      const searchEntryPoint = extractClientSearchEntryPoint(gm);
+      const summary = groundingRes.text?.trim() || "";
+      if (summary || sources.length > 0) {
+        return {
+          hasResults: true,
+          contextBlock:
+            language === "en"
+              ? `[LIVE GOOGLE SEARCH RESULTS]\n${summary}`
+              : `[RÉSULTATS GOOGLE WEB EN DIRECT]\n${summary}`,
+          sources,
+          searchEntryPoint,
+        };
+      }
+    } catch (err) {
+      const classified = classifyClientSearchFailure(err, language);
+      nativeReason = classified.shortReason;
+      if (classified.isGroundingQuotaOrTool) {
+        clientSearchCooldownUntil = Date.now() + CLIENT_SEARCH_COOLDOWN_MS;
+      }
+    }
+  } else {
+    nativeReason =
+      language === "en"
+        ? clientLastGroundingReasonEn || "quota cooldown active"
+        : clientLastGroundingReasonFr || "mise en pause quota Google Search";
+  }
+
+  const fallback = await performClientFallbackWebSearch(trimmed, language);
+  if (fallback.hasResults) {
+    return {
+      hasResults: true,
+      contextBlock: fallback.contextBlock,
+      sources: fallback.sources,
+      searchEntryPoint: [],
+    };
+  }
+
+  return {
+    hasResults: false,
+    contextBlock: "",
+    sources: [],
+    searchEntryPoint: [],
+    notice: formatDirectSearchUnavailableNotice(
+      language,
+      nativeReason,
+      fallback.errorDetail
+    ),
+  };
+}
+
+export async function directStreamChat(params: {
+  message: string;
+  history: DirectChatHistoryTurn[];
+  systemInstruction: string;
+  screenImageBase64?: string;
+  language: CompanionLanguage;
+  webSearchEnabled: boolean;
+  signal: AbortSignal;
+  onChunk: (chunk: string) => void;
+  onSources?: (
+    sources: WebSearchSource[],
+    searchEntryPoint: SearchEntryPointChip[]
+  ) => void;
+}): Promise<{
+  text: string;
+  sources: WebSearchSource[];
+  searchEntryPoint: SearchEntryPointChip[];
+  webSearchNotice?: string;
+}> {
+  const ai = createDirectAiClient(false);
+  const contents: Array<{
+    role: "user" | "model";
+    parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }>;
+  }> = [];
+
+  for (const turn of params.history.slice(-16)) {
+    if (!turn.text?.trim()) continue;
+    contents.push({
+      role: turn.role === "model" ? "model" : "user",
+      parts: [{ text: turn.text }],
+    });
+  }
+
+  const userParts: Array<
+    { text: string } | { inlineData: { mimeType: string; data: string } }
+  > = [];
+  if (params.screenImageBase64) {
+    userParts.push({
+      inlineData: { mimeType: "image/jpeg", data: params.screenImageBase64 },
+    });
+  }
+  userParts.push({ text: params.message.trim() });
+  contents.push({ role: "user", parts: userParts });
+
+  const runPass = async (withSearch: boolean, extraWebContext?: string) => {
+    const effectiveInstruction = extraWebContext
+      ? `${params.systemInstruction}\n\n${extraWebContext}`
+      : params.systemInstruction;
+
+    const responseStream = await ai.models.generateContentStream({
+      model: "gemini-3.1-flash-lite",
+      contents,
+      config: {
+        systemInstruction: effectiveInstruction,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        ...(withSearch ? { tools: [{ googleSearch: {} }] } : {}),
+      },
+    });
+
+    let fullText = "";
+    let sources: WebSearchSource[] = [];
+    let searchEntryPoint: SearchEntryPointChip[] = [];
+
+    for await (const chunk of responseStream) {
+      if (params.signal.aborted) break;
+      const gm = chunk.candidates?.[0]?.groundingMetadata;
+      if (gm) {
+        const nextSources = extractClientGroundingSources(gm, sources);
+        const nextSep = extractClientSearchEntryPoint(gm, searchEntryPoint);
+        if (
+          nextSources.length > sources.length ||
+          nextSep.length > searchEntryPoint.length
+        ) {
+          sources = nextSources;
+          searchEntryPoint = nextSep;
+          params.onSources?.(sources, searchEntryPoint);
+        }
+      }
+      const piece = chunk.text ?? "";
+      if (piece) {
+        fullText += piece;
+        params.onChunk(piece);
+      }
+    }
+    return {
+      text: fullText.trim(),
+      sources,
+      searchEntryPoint,
+    };
+  };
+
+  if (params.webSearchEnabled) {
+    let nativeReason: string | undefined;
+    if (Date.now() >= clientSearchCooldownUntil) {
+      try {
+        return await runPass(true);
+      } catch (err) {
+        if (params.signal.aborted) throw err;
+        const classified = classifyClientSearchFailure(err, params.language);
+        nativeReason = classified.shortReason;
+        if (classified.isGroundingQuotaOrTool) {
+          clientSearchCooldownUntil = Date.now() + CLIENT_SEARCH_COOLDOWN_MS;
+        }
+      }
+    } else {
+      nativeReason =
+        params.language === "en"
+          ? clientLastGroundingReasonEn || "quota cooldown active"
+          : clientLastGroundingReasonFr || "mise en pause quota Google Search";
+    }
+
+    const fallback = await performClientFallbackWebSearch(
+      params.message.trim(),
+      params.language
+    );
+    if (fallback.hasResults) {
+      params.onSources?.(fallback.sources, []);
+      const answeredWithFallback = await runPass(false, fallback.contextBlock);
+      return {
+        ...answeredWithFallback,
+        sources: fallback.sources,
+      };
+    }
+
+    const fallbackResult = await runPass(false);
+    return {
+      ...fallbackResult,
+      webSearchNotice: formatDirectSearchUnavailableNotice(
+        params.language,
+        nativeReason,
+        fallback.errorDetail
+      ),
+    };
+  }
+
+  return await runPass(false);
+}
+
+export async function directChatLiveTurn(params: {
+  message: string;
+  history: DirectChatHistoryTurn[];
+  systemInstruction: string;
+  screenImageBase64?: string;
+  voiceName: VoiceName;
+  language: CompanionLanguage;
+  webSearchEnabled: boolean;
+  signal: AbortSignal;
+  onPcmBase64: (pcmBase64: string) => Promise<void>;
+  onTranscriptDelta: (delta: string) => void;
+  onSources?: (
+    sources: WebSearchSource[],
+    searchEntryPoint: SearchEntryPointChip[]
+  ) => void;
+}): Promise<{
+  text: string;
+  sources: WebSearchSource[];
+  searchEntryPoint: SearchEntryPointChip[];
+  webSearchNotice?: string;
+}> {
+  let webContext = "";
+  let preSources: WebSearchSource[] = [];
+  let preSearchEntryPoint: SearchEntryPointChip[] = [];
+  let webSearchNotice: string | undefined;
+
+  // Separate web search from gemini-4-live audio turn (native Google Search + CORS client fallback)
+  if (params.webSearchEnabled) {
+    const searchRes = await runClientWebSearchForDirectMode(
+      params.message.trim(),
+      params.language
+    );
+    if (searchRes.hasResults) {
+      webContext = `\n\n${searchRes.contextBlock}`;
+      preSources = searchRes.sources;
+      preSearchEntryPoint = searchRes.searchEntryPoint;
+      if (preSources.length > 0 || preSearchEntryPoint.length > 0) {
+        params.onSources?.(preSources, preSearchEntryPoint);
+      }
+    } else if (searchRes.notice) {
+      webSearchNotice = searchRes.notice;
+    }
+  }
+
+  const liveAi = createDirectAiClient(true);
+  let fullTranscript = "";
+  let hasSentAudio = false;
+  let sessionRef: Awaited<ReturnType<GoogleGenAI["live"]["connect"]>> | null =
+    null;
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      try {
+        sessionRef?.close();
+      } catch {
+        // Ignore
+      }
+      if (!settled) {
+        settled = true;
+        reject(new DOMException("Aborted", "AbortError"));
+      }
+    };
+
+    if (params.signal.aborted) {
+      onAbort();
+      return;
+    }
+    params.signal.addEventListener("abort", onAbort, { once: true });
+
+    const timeoutId = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try {
+          sessionRef?.close();
+        } catch {
+          // Ignore
+        }
+        reject(new Error("Gemini Live timeout"));
+      }
+    }, 45000);
+
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      params.signal.removeEventListener("abort", onAbort);
+      try {
+        sessionRef?.close();
+      } catch {
+        // Ignore
+      }
+      if (err) reject(err);
+      else resolve();
+    };
+
+    liveAi.live
+      .connect({
+        model: "gemini-4-live",
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: params.voiceName },
+            },
+          },
+          outputAudioTranscription: {},
+          systemInstruction: params.systemInstruction + webContext,
+        },
+        callbacks: {
+          onmessage: (liveMsg: LiveServerMessage) => {
+            if (params.signal.aborted) return;
+            const content = liveMsg.serverContent;
+            for (const part of content?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                hasSentAudio = true;
+                void params.onPcmBase64(part.inlineData.data);
+              }
+            }
+            if (content?.outputTranscription?.text) {
+              fullTranscript += content.outputTranscription.text;
+              params.onTranscriptDelta(content.outputTranscription.text);
+            }
+            if (content?.turnComplete) {
+              finish();
+            }
+          },
+          onerror: (err) => {
+            if (!hasSentAudio) finish(err);
+          },
+          onclose: (ev) => {
+            if (hasSentAudio) {
+              finish();
+            } else {
+              const detail = formatWebSocketCloseDetail(
+                ev?.code,
+                ev?.reason,
+                params.language
+              );
+              finish(
+                new Error(
+                  params.language === "en"
+                    ? `Live connection closed ${detail}`
+                    : `Session Live interrompue ${detail}`
+                )
+              );
+            }
+          },
+        },
+      })
+      .then(async (session) => {
+        if (params.signal.aborted) {
+          try {
+            session.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        sessionRef = session;
+        if (params.screenImageBase64) {
+          session.sendRealtimeInput({
+            video: { data: params.screenImageBase64, mimeType: "image/jpeg" },
+          });
+          await new Promise((r) => window.setTimeout(r, 450));
+          if (params.signal.aborted) return;
+        }
+        const turns = [
+          ...params.history
+            .slice(-12)
+            .filter((t) => t.text?.trim())
+            .map((t) => ({
+              role: (t.role === "model" ? "model" : "user") as "user" | "model",
+              parts: [{ text: t.text.trim() }],
+            })),
+          { role: "user" as const, parts: [{ text: params.message.trim() }] },
+        ];
+        session.sendClientContent({ turns, turnComplete: true });
+      })
+      .catch(finish);
+  });
+
+  return {
+    text: fullTranscript.trim(),
+    sources: preSources,
+    searchEntryPoint: preSearchEntryPoint,
+    webSearchNotice,
+  };
+}
+
+export async function directPreviewVoice(params: {
+  voiceName: VoiceName;
+  companionName: string;
+  language: CompanionLanguage;
+  signal: AbortSignal;
+  onPcmBase64: (pcmBase64: string) => Promise<void>;
+}): Promise<void> {
+  const liveAi = createDirectAiClient(true);
+  const samplePrompt =
+    params.language === "fr"
+      ? `Dis naturellement et chaleureusement en une courte phrase : « Coucou, je suis ${params.companionName}, ravie de discuter avec toi ! »`
+      : `Say naturally in one short sentence: "Hi there, I'm ${params.companionName}, ready whenever you want to chat!"`;
+
+  let sessionRef: Awaited<ReturnType<GoogleGenAI["live"]["connect"]>> | null =
+    null;
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      try {
+        sessionRef?.close();
+      } catch {
+        // Ignore
+      }
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const onAbort = () => finish(new DOMException("Aborted", "AbortError"));
+    if (params.signal.aborted) {
+      onAbort();
+      return;
+    }
+    params.signal.addEventListener("abort", onAbort, { once: true });
+
+    liveAi.live
+      .connect({
+        model: "gemini-4-live",
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: params.voiceName },
+            },
+          },
+        },
+        callbacks: {
+          onmessage: (msg: LiveServerMessage) => {
+            if (params.signal.aborted) return;
+            for (const part of msg.serverContent?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                void params.onPcmBase64(part.inlineData.data);
+              }
+            }
+            if (msg.serverContent?.turnComplete) {
+              finish();
+            }
+          },
+          onerror: (err) => finish(err),
+          onclose: () => finish(),
+        },
+      })
+      .then((session) => {
+        if (params.signal.aborted) {
+          try {
+            session.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        sessionRef = session;
+        session.sendClientContent({
+          turns: [{ role: "user", parts: [{ text: samplePrompt }] }],
+          turnComplete: true,
+        });
+      })
+      .catch(finish);
+  });
+}
+
+export async function directExtractMemory(params: {
+  transcript: Array<{ role: string; text: string }>;
+  existingFacts: string[];
+  companionName: string;
+  language: CompanionLanguage;
+}): Promise<{ newFacts: string[]; sessionSummary: string }> {
+  const ai = createDirectAiClient(false);
+  const isEn = params.language === "en";
+  const dialogue = params.transcript
+    .slice(-40)
+    .map(
+      (t) =>
+        `${t.role === "user" ? (isEn ? "User" : "Utilisateur") : params.companionName}: ${t.text}`
+    )
+    .join("\n");
+
+  const prompt = isEn
+    ? `Analyze this conversation between the user and ${params.companionName}.\nKnown facts:\n${params.existingFacts.join("\n") || "(none)"}\n\nExchange:\n${dialogue}\n\nExtract only NEW durable facts and a 1-sentence summary in English.`
+    : `Analyse cet échange entre l'utilisateur et ${params.companionName}.\nFaits déjà connus :\n${params.existingFacts.join("\n") || "(aucun)"}\n\nÉchange :\n${dialogue}\n\nExtrais uniquement les NOUVEAUX faits durables et un résumé en une phrase (en français).`;
+
+  const response = await ai.models.generateContent({
+    model: "gemini-3.1-flash-lite",
+    contents: prompt,
+    config: {
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          newFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
+          sessionSummary: { type: Type.STRING },
+        },
+        required: ["newFacts", "sessionSummary"],
+      },
+    },
+  });
+
+  const parsed = JSON.parse((response.text ?? "{}").trim()) as {
+    newFacts?: string[];
+    sessionSummary?: string;
+  };
+  return {
+    newFacts: Array.isArray(parsed.newFacts) ? parsed.newFacts : [],
+    sessionSummary: parsed.sessionSummary ?? "",
+  };
+}

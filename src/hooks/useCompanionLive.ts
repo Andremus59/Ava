@@ -1,0 +1,1720 @@
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import {
+  Modality,
+  Type,
+  type FunctionDeclaration,
+  type GoogleGenAI,
+  type LiveServerMessage,
+} from "@google/genai";
+import type { TalkingHeadHandle } from "../components/TalkingHeadAvatar";
+import type {
+  CompanionLanguage,
+  CompanionMood,
+  CompanionState,
+  SearchEntryPointChip,
+  TranscriptEntry,
+  VoiceName,
+  WebSearchSource,
+} from "../types/companion";
+import {
+  LiveAudioPlayer,
+  computeRms,
+  float32ToPcm16Base64,
+} from "../utils/audioUtils";
+import { parseAndStripEmotionTags } from "../utils/emotionParser";
+import {
+  buildApiUrl,
+  buildLiveWsUrl,
+  createDirectAiClient,
+  directChatLiveTurn,
+  directPreviewVoice,
+  directStreamChat,
+  formatTransportError,
+  formatWebSocketCloseDetail,
+  runClientWebSearchForDirectMode,
+  shouldUseDirectGeminiClient,
+} from "../utils/apiTransport";
+
+const CLIENT_SEARCH_WEB_TOOL: FunctionDeclaration = {
+  name: "search_web",
+  description:
+    "Search the live web for recent news, weather, current facts, or verifiable information.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      query: { type: Type.STRING, description: "Search keywords" },
+    },
+    required: ["query"],
+  },
+};
+
+interface UseCompanionLiveOptions {
+  systemInstruction: string;
+  voice: VoiceName;
+  language: CompanionLanguage;
+  companionName: string;
+  webSearchEnabled: boolean;
+  talkingHeadRef: RefObject<TalkingHeadHandle | null>;
+}
+
+export interface LiveSubtitleState {
+  speaker: "user" | "companion";
+  text: string;
+  updatedAt: number;
+}
+
+function downsampleBuffer(
+  buffer: Float32Array,
+  fromRate: number,
+  toRate: number
+): Float32Array {
+  if (fromRate === toRate) return buffer;
+  const ratio = fromRate / toRate;
+  const newLength = Math.round(buffer.length / ratio);
+  const result = new Float32Array(newLength);
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+  while (offsetResult < result.length) {
+    const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
+    let accum = 0;
+    let count = 0;
+    for (
+      let i = offsetBuffer;
+      i < nextOffsetBuffer && i < buffer.length;
+      i++
+    ) {
+      accum += buffer[i];
+      count++;
+    }
+    result[offsetResult] = count > 0 ? accum / count : 0;
+    offsetResult++;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return result;
+}
+
+export function useCompanionLive({
+  systemInstruction,
+  voice,
+  language,
+  companionName,
+  webSearchEnabled,
+  talkingHeadRef,
+}: UseCompanionLiveOptions) {
+  const [isLiveConnected, setIsLiveConnected] = useState(false);
+  const [isConnecting, setIsConnecting] = useState(false);
+  const [isMicMuted, setIsMicMuted] = useState(false);
+  const [companionState, setCompanionState] = useState<CompanionState>("idle");
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [aiMood, setAiMood] = useState<CompanionMood | null>(null);
+  const [isWatchingScreen, setIsWatchingScreen] = useState(false);
+  const [screenPreviewUrl, setScreenPreviewUrl] = useState<string | null>(null);
+  const [liveSubtitle, setLiveSubtitle] = useState<LiveSubtitleState | null>(
+    null
+  );
+  const [liveSources, setLiveSources] = useState<WebSearchSource[]>([]);
+  const [liveSearchEntryPoint, setLiveSearchEntryPoint] = useState<
+    SearchEntryPointChip[]
+  >([]);
+  const [responseTurnId, setResponseTurnId] = useState(0);
+  const [webSearchNotice, setWebSearchNotice] = useState<string | null>(null);
+  const [transcripts, setTranscripts] = useState<TranscriptEntry[]>([]);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [speakTextReplies, setSpeakTextReplies] = useState(true);
+  const [previewingVoice, setPreviewingVoice] = useState<VoiceName | null>(null);
+
+  // Refs to prevent stale closures inside audio/timer/ws callbacks
+  const wsRef = useRef<WebSocket | null>(null);
+  const directLiveSessionRef = useRef<Awaited<
+    ReturnType<GoogleGenAI["live"]["connect"]>
+  > | null>(null);
+  const manualLiveStopRef = useRef(false);
+  const serverLiveErrorRef = useRef(false);
+  const playerRef = useRef<LiveAudioPlayer | null>(null);
+  const inputCtxRef = useRef<AudioContext | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const isMicMutedRef = useRef(false);
+  const isLiveConnectedRef = useRef(false);
+  const systemInstructionRef = useRef(systemInstruction);
+  const voiceRef = useRef(voice);
+  const prevVoiceRef = useRef(voice);
+  const languageRef = useRef(language);
+  const prevLanguageRef = useRef(language);
+  const webSearchEnabledRef = useRef(webSearchEnabled);
+  const transcriptsRef = useRef<TranscriptEntry[]>([]);
+
+  // TalkingHead audio playback sync refs
+  const headSpeakingRef = useRef(false);
+  const headAudioLevelRef = useRef(0);
+
+  // Screen capture refs
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const screenTimerRef = useRef<number | null>(null);
+  const screenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const screenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const latestScreenFrameRef = useRef<string | null>(null);
+
+  // Transcript streaming accumulators & active request abort controllers
+  const pendingInputTextRef = useRef("");
+  const pendingOutputRawRef = useRef("");
+  const micLevelRef = useRef(0);
+  const isThinkingRef = useRef(false);
+  const speakTextRepliesRef = useRef(true);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    speakTextRepliesRef.current = speakTextReplies;
+  }, [speakTextReplies]);
+
+  useEffect(() => {
+    systemInstructionRef.current = systemInstruction;
+  }, [systemInstruction]);
+
+  useEffect(() => {
+    voiceRef.current = voice;
+  }, [voice]);
+
+  useEffect(() => {
+    languageRef.current = language;
+  }, [language]);
+
+  useEffect(() => {
+    webSearchEnabledRef.current = webSearchEnabled;
+    if (!webSearchEnabled) {
+      setWebSearchNotice(null);
+      setLiveSources([]);
+      setLiveSearchEntryPoint([]);
+    }
+    if (
+      isLiveConnectedRef.current &&
+      wsRef.current &&
+      wsRef.current.readyState === WebSocket.OPEN
+    ) {
+      wsRef.current.send(
+        JSON.stringify({ type: "setWebSearch", enabled: webSearchEnabled })
+      );
+    }
+    if (isLiveConnectedRef.current && directLiveSessionRef.current) {
+      try {
+        directLiveSessionRef.current.sendContextUpdate({
+          tools: {
+            tools: webSearchEnabled
+              ? [{ functionDeclarations: [CLIENT_SEARCH_WEB_TOOL] }]
+              : [],
+          },
+        });
+      } catch {
+        // Ignore if mid-call tool update is unsupported on active direct session
+      }
+    }
+  }, [webSearchEnabled]);
+
+  useEffect(() => {
+    isMicMutedRef.current = isMicMuted;
+  }, [isMicMuted]);
+
+  useEffect(() => {
+    transcriptsRef.current = transcripts;
+  }, [transcripts]);
+
+  // Gently relax AI-driven mood back to null after being idle
+  useEffect(() => {
+    if (companionState !== "idle" || aiMood === null) return;
+    const timer = window.setTimeout(() => {
+      setAiMood(null);
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [companionState, aiMood]);
+
+  const handleHeadSpeechStateChange = useCallback((speaking: boolean) => {
+    headSpeakingRef.current = speaking;
+    if (!speaking) {
+      headAudioLevelRef.current = 0;
+    }
+  }, []);
+
+  const handleHeadAudioLevelChange = useCallback((level: number) => {
+    headAudioLevelRef.current = level;
+  }, []);
+
+  const clearError = useCallback(() => {
+    setErrorMessage(null);
+  }, []);
+
+  const clearWebSearchNotice = useCallback(() => {
+    setWebSearchNotice(null);
+  }, []);
+
+  const clearWebSources = useCallback(() => {
+    setLiveSources([]);
+    setLiveSearchEntryPoint([]);
+    setWebSearchNotice(null);
+  }, []);
+
+  const appendTranscript = useCallback(
+    (role: "user" | "companion", text: string) => {
+      const cleaned =
+        role === "companion"
+          ? parseAndStripEmotionTags(text).cleanText
+          : text.trim();
+      if (!cleaned) return;
+      const entry: TranscriptEntry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        role,
+        text: cleaned,
+        timestamp: Date.now(),
+      };
+      setTranscripts((prev) => [...prev.slice(-49), entry]);
+    },
+    []
+  );
+
+  // Flush any buffered live speech fragments into transcript history
+  const flushPendingTranscripts = useCallback(() => {
+    if (pendingInputTextRef.current.trim()) {
+      appendTranscript("user", pendingInputTextRef.current);
+      pendingInputTextRef.current = "";
+    }
+    if (pendingOutputRawRef.current.trim()) {
+      appendTranscript("companion", pendingOutputRawRef.current);
+      pendingOutputRawRef.current = "";
+    }
+  }, [appendTranscript]);
+
+  // Throttled loop syncing state & audio level across TalkingHead, fallback player, and mic
+  useEffect(() => {
+    let rafId = 0;
+    let lastState: CompanionState | null = null;
+    let lastLevel = -1;
+
+    const tick = () => {
+      const player = playerRef.current;
+      let nextState: CompanionState;
+      let nextLevel: number;
+
+      if (headSpeakingRef.current) {
+        nextState = "speaking";
+        nextLevel = headAudioLevelRef.current;
+      } else if (player && player.isPlaying()) {
+        nextState = "speaking";
+        nextLevel = player.getOutputLevel();
+      } else if (isThinkingRef.current) {
+        nextState = "thinking";
+        nextLevel = 0.15;
+      } else if (isLiveConnectedRef.current && !isMicMutedRef.current) {
+        nextState = "listening";
+        nextLevel = micLevelRef.current;
+      } else {
+        nextState = "idle";
+        nextLevel = 0;
+      }
+
+      if (nextState !== lastState) {
+        lastState = nextState;
+        setCompanionState(nextState);
+      }
+      if (
+        Math.abs(nextLevel - lastLevel) > 0.015 ||
+        (nextLevel === 0 && lastLevel !== 0)
+      ) {
+        lastLevel = nextLevel;
+        setAudioLevel(nextLevel);
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
+  const cleanupAudioInput = useCallback(() => {
+    if (processorRef.current) {
+      try {
+        processorRef.current.disconnect();
+      } catch {
+        // Ignore
+      }
+      processorRef.current.onaudioprocess = null;
+      processorRef.current = null;
+    }
+    if (micStreamRef.current) {
+      for (const track of micStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      micStreamRef.current = null;
+    }
+    if (inputCtxRef.current && inputCtxRef.current.state !== "closed") {
+      void inputCtxRef.current.close();
+      inputCtxRef.current = null;
+    }
+    micLevelRef.current = 0;
+  }, []);
+
+  // Screen sharing & periodic JPEG frame capture (<= 1 FPS)
+  const captureScreenFrameNow = useCallback((): string | null => {
+    const vid = screenVideoRef.current;
+    const cvs = screenCanvasRef.current;
+    if (
+      !vid ||
+      !cvs ||
+      vid.readyState < 2 ||
+      vid.videoWidth === 0 ||
+      vid.videoHeight === 0
+    ) {
+      return null;
+    }
+
+    const maxDim = 896;
+    const largestSide = Math.max(vid.videoWidth, vid.videoHeight);
+    const scale = Math.min(1, maxDim / largestSide);
+    cvs.width = Math.max(1, Math.round(vid.videoWidth * scale));
+    cvs.height = Math.max(1, Math.round(vid.videoHeight * scale));
+
+    const ctx = cvs.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(vid, 0, 0, cvs.width, cvs.height);
+
+    const dataUrl = cvs.toDataURL("image/jpeg", 0.72);
+    const base64 = dataUrl.split(",")[1];
+    if (!base64) return null;
+
+    latestScreenFrameRef.current = base64;
+    setScreenPreviewUrl(dataUrl);
+    return base64;
+  }, []);
+
+  const streamPcmChunkToAvatar = useCallback(
+    async (pcmBase64: string) => {
+      const head = talkingHeadRef.current;
+      if (head) {
+        try {
+          await head.streamPcmBase64(pcmBase64);
+          return;
+        } catch {
+          // Fallback to WebAudio PCM player
+        }
+      }
+      if (!playerRef.current) {
+        playerRef.current = new LiveAudioPlayer();
+      }
+      playerRef.current.enqueuePcmBase64(pcmBase64);
+    },
+    [talkingHeadRef]
+  );
+
+  const stopLiveSession = useCallback(() => {
+    manualLiveStopRef.current = true;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    setPreviewingVoice(null);
+
+    flushPendingTranscripts();
+    isLiveConnectedRef.current = false;
+    isThinkingRef.current = false;
+    setIsLiveConnected(false);
+    setIsConnecting(false);
+
+    if (wsRef.current) {
+      const activeWs = wsRef.current;
+      wsRef.current = null;
+      try {
+        if (activeWs.readyState === WebSocket.OPEN) {
+          activeWs.send(JSON.stringify({ type: "close" }));
+        }
+        activeWs.close(1000, "client_stop");
+      } catch {
+        // Ignore
+      }
+    }
+
+    if (directLiveSessionRef.current) {
+      const activeDirect = directLiveSessionRef.current;
+      directLiveSessionRef.current = null;
+      try {
+        activeDirect.close();
+      } catch {
+        // Ignore
+      }
+    }
+
+    cleanupAudioInput();
+    talkingHeadRef.current?.stopSpeaking();
+    playerRef.current?.clear();
+    headSpeakingRef.current = false;
+    headAudioLevelRef.current = 0;
+    setCompanionState("idle");
+  }, [cleanupAudioInput, flushPendingTranscripts, talkingHeadRef]);
+
+  const startLiveSession = useCallback(async () => {
+    if (isLiveConnectedRef.current || isConnecting) return;
+
+    manualLiveStopRef.current = false;
+    serverLiveErrorRef.current = false;
+    setErrorMessage(null);
+    setIsConnecting(true);
+
+    const isEn = languageRef.current === "en";
+
+    // 1. Validate microphone availability & permissions cleanly (Electron / browser)
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setIsConnecting(false);
+      setErrorMessage(
+        isEn
+          ? "Microphone API unavailable in this environment. Check Electron media permissions or use text mode."
+          : "API microphone indisponible dans cet environnement. Vérifiez les permissions média d'Electron ou passez en mode texte."
+      );
+      return;
+    }
+
+    let micStream: MediaStream;
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+    } catch (err) {
+      setIsConnecting(false);
+      const name = err instanceof DOMException ? err.name : "";
+      if (
+        name === "NotAllowedError" ||
+        name === "PermissionDeniedError" ||
+        name === "SecurityError"
+      ) {
+        setErrorMessage(
+          isEn
+            ? "Microphone permission denied. Allow microphone access in Windows/Electron settings or use text mode."
+            : "Permission microphone refusée. Autorisez l'accès au micro dans Windows/Electron ou utilisez le mode texte."
+        );
+      } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        setErrorMessage(
+          isEn
+            ? "No microphone detected on this system. Connect a mic or switch to text mode."
+            : "Aucun microphone détecté sur ce système. Branchez un micro ou utilisez le mode texte."
+        );
+      } else if (name === "NotReadableError" || name === "TrackStartError") {
+        setErrorMessage(
+          isEn
+            ? "Microphone is currently busy in another app. Free the audio device and retry."
+            : "Le microphone est déjà utilisé par une autre application ou bloqué par Windows."
+        );
+      } else {
+        setErrorMessage(
+          isEn
+            ? "Unable to access microphone. Check your audio input or switch to text mode."
+            : "Impossible d'accéder au microphone. Vérifiez qu'un micro est connecté ou passez en mode texte."
+        );
+      }
+      return;
+    }
+
+    micStreamRef.current = micStream;
+
+    if (!playerRef.current) {
+      playerRef.current = new LiveAudioPlayer();
+    }
+
+    const startMicAudioCapture = async (
+      onPcmChunk: (base64Pcm16: string) => void
+    ) => {
+      try {
+        const audioCtx = new AudioContext({ sampleRate: 16000 });
+        if (audioCtx.state === "suspended") {
+          await audioCtx.resume().catch(() => undefined);
+        }
+        inputCtxRef.current = audioCtx;
+        const source = audioCtx.createMediaStreamSource(micStream);
+        const processor = audioCtx.createScriptProcessor(2048, 1, 1);
+        processorRef.current = processor;
+
+        processor.onaudioprocess = (e) => {
+          if (isMicMutedRef.current || !isLiveConnectedRef.current) {
+            micLevelRef.current = 0;
+            return;
+          }
+          const rawInput = e.inputBuffer.getChannelData(0);
+          const resampled =
+            audioCtx.sampleRate !== 16000
+              ? downsampleBuffer(rawInput, audioCtx.sampleRate, 16000)
+              : rawInput;
+
+          const rms = computeRms(resampled);
+          micLevelRef.current = Math.min(1, rms * 5.5);
+          onPcmChunk(float32ToPcm16Base64(resampled));
+        };
+
+        source.connect(processor);
+        const silentGain = audioCtx.createGain();
+        silentGain.gain.value = 0;
+        processor.connect(silentGain);
+        silentGain.connect(audioCtx.destination);
+      } catch {
+        setErrorMessage(
+          isEn
+            ? "Browser audio initialization error while starting microphone capture."
+            : "Erreur d'initialisation audio lors de la capture micro."
+        );
+        stopLiveSession();
+      }
+    };
+
+    const handleLiveAudioOut = (pcmBase64: string) => {
+      isThinkingRef.current = false;
+      const head = talkingHeadRef.current;
+      if (head) {
+        void head.streamPcmBase64(pcmBase64).catch(() => {
+          playerRef.current?.enqueuePcmBase64(pcmBase64);
+        });
+      } else {
+        playerRef.current?.enqueuePcmBase64(pcmBase64);
+      }
+    };
+
+    const handleInputTranscript = (txt: string) => {
+      if (!pendingInputTextRef.current.trim()) {
+        setResponseTurnId((id) => id + 1);
+        setLiveSources([]);
+        setLiveSearchEntryPoint([]);
+        setWebSearchNotice(null);
+      }
+      if (pendingOutputRawRef.current.trim()) {
+        appendTranscript("companion", pendingOutputRawRef.current);
+        pendingOutputRawRef.current = "";
+      }
+      pendingInputTextRef.current += txt;
+      setLiveSubtitle({
+        speaker: "user",
+        text: pendingInputTextRef.current.trim(),
+        updatedAt: Date.now(),
+      });
+    };
+
+    const handleOutputTranscript = (txt: string) => {
+      isThinkingRef.current = false;
+      if (!pendingOutputRawRef.current.trim()) {
+        setResponseTurnId((id) => id + 1);
+      }
+      if (pendingInputTextRef.current.trim()) {
+        appendTranscript("user", pendingInputTextRef.current);
+        pendingInputTextRef.current = "";
+      }
+      pendingOutputRawRef.current += txt;
+      const { cleanText, mood } = parseAndStripEmotionTags(
+        pendingOutputRawRef.current
+      );
+      if (mood) setAiMood(mood);
+      if (cleanText) {
+        setLiveSubtitle({
+          speaker: "companion",
+          text: cleanText,
+          updatedAt: Date.now(),
+        });
+      }
+    };
+
+    const handleInterrupted = () => {
+      talkingHeadRef.current?.stopSpeaking();
+      playerRef.current?.clear();
+      headSpeakingRef.current = false;
+      headAudioLevelRef.current = 0;
+      isThinkingRef.current = false;
+      flushPendingTranscripts();
+    };
+
+    const handleTurnComplete = () => {
+      talkingHeadRef.current?.notifyStreamEnd();
+      isThinkingRef.current = false;
+      flushPendingTranscripts();
+    };
+
+    // 2A. Standalone Electron file:// mode (no backend URL): direct @google/genai Live session
+    if (shouldUseDirectGeminiClient()) {
+      try {
+        const liveAi = createDirectAiClient(true);
+        let ready = false;
+        let useSearchTool = webSearchEnabledRef.current;
+
+        const connectDirect = async (withTool: boolean) => {
+          const session = await liveAi.live.connect({
+            model: "gemini-4-live",
+            config: {
+              responseModalities: [Modality.AUDIO],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: voiceRef.current },
+                },
+              },
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              ...(withTool
+                ? { tools: [{ functionDeclarations: [CLIENT_SEARCH_WEB_TOOL] }] }
+                : {}),
+              systemInstruction: systemInstructionRef.current,
+            },
+            callbacks: {
+              onmessage: (message: LiveServerMessage) => {
+                const toolCalls = message.toolCall?.functionCalls;
+                if (toolCalls && toolCalls.length > 0 && session) {
+                  void (async () => {
+                    const responses = await Promise.all(
+                      toolCalls.map(async (call) => {
+                        if (call.name === "search_web") {
+                          const query = String(
+                            (call.args as { query?: unknown })?.query ?? ""
+                          ).trim();
+                          const searchRes =
+                            await runClientWebSearchForDirectMode(
+                              query || pendingInputTextRef.current.trim(),
+                              languageRef.current
+                            );
+                          if (searchRes.sources.length > 0) {
+                            setLiveSources(searchRes.sources);
+                          }
+                          if (searchRes.searchEntryPoint.length > 0) {
+                            setLiveSearchEntryPoint(searchRes.searchEntryPoint);
+                          }
+                          if (!searchRes.hasResults && searchRes.notice) {
+                            setWebSearchNotice(searchRes.notice);
+                          }
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: searchRes.hasResults,
+                              results: searchRes.hasResults
+                                ? searchRes.contextBlock
+                                : searchRes.notice || "No web results found.",
+                            },
+                          };
+                        }
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: { error: "Unsupported tool" },
+                        };
+                      })
+                    );
+                    try {
+                      session.sendToolResponse({ functionResponses: responses });
+                    } catch {
+                      // Ignore
+                    }
+                  })();
+                }
+
+                const content = message.serverContent;
+                for (const part of content?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data) {
+                    handleLiveAudioOut(part.inlineData.data);
+                  }
+                }
+                if (content?.inputTranscription?.text) {
+                  handleInputTranscript(content.inputTranscription.text);
+                }
+                if (content?.outputTranscription?.text) {
+                  handleOutputTranscript(content.outputTranscription.text);
+                }
+                if (content?.interrupted) handleInterrupted();
+                if (content?.turnComplete) handleTurnComplete();
+              },
+              onerror: (err) => {
+                if (!ready || manualLiveStopRef.current) return;
+                setErrorMessage(
+                  formatTransportError(err, languageRef.current, "live")
+                );
+                stopLiveSession();
+              },
+              onclose: (ev) => {
+                if (manualLiveStopRef.current || !ready) return;
+                const detail = formatWebSocketCloseDetail(
+                  ev?.code,
+                  ev?.reason,
+                  languageRef.current
+                );
+                setErrorMessage(
+                  languageRef.current === "en"
+                    ? `Live WebSocket closed ${detail}`
+                    : `Connexion WebSocket Live fermée ${detail}`
+                );
+                stopLiveSession();
+              },
+            },
+          });
+          return session;
+        };
+
+        let session;
+        try {
+          session = await connectDirect(useSearchTool);
+        } catch (firstErr) {
+          if (useSearchTool) {
+            useSearchTool = false;
+            session = await connectDirect(false);
+            const reasonDetail = formatTransportError(
+              firstErr,
+              languageRef.current,
+              "live"
+            );
+            setWebSearchNotice(
+              isEn
+                ? `Live web search tool disabled for voice stability (${reasonDetail}).`
+                : `Outil de recherche web désactivé pour stabiliser l'appel vocal (${reasonDetail}).`
+            );
+          } else {
+            throw firstErr;
+          }
+        }
+
+        if (manualLiveStopRef.current) {
+          try {
+            session.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+
+        ready = true;
+        directLiveSessionRef.current = session;
+        isLiveConnectedRef.current = true;
+        setIsLiveConnected(true);
+        setIsConnecting(false);
+
+        const immediateFrame =
+          captureScreenFrameNow() || latestScreenFrameRef.current;
+        if (immediateFrame) {
+          session.sendRealtimeInput({
+            video: { data: immediateFrame, mimeType: "image/jpeg" },
+          });
+        }
+
+        await startMicAudioCapture((base64Pcm) => {
+          directLiveSessionRef.current?.sendRealtimeInput({
+            audio: { data: base64Pcm, mimeType: "audio/pcm;rate=16000" },
+          });
+        });
+      } catch (err) {
+        setErrorMessage(
+          formatTransportError(err, languageRef.current, "live")
+        );
+        stopLiveSession();
+      }
+      return;
+    }
+
+    // 2B. Standard Express WebSocket bridge (/ws/live)
+    const liveWsUrl = buildLiveWsUrl();
+    const ws = new WebSocket(liveWsUrl);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      ws.send(
+        JSON.stringify({
+          type: "init",
+          systemInstruction: systemInstructionRef.current,
+          voiceName: voiceRef.current,
+          language: languageRef.current,
+          webSearchEnabled: webSearchEnabledRef.current,
+        })
+      );
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data) as {
+          type?: string;
+          data?: string;
+          text?: string;
+          message?: string;
+          reason?: string;
+          code?: number | string;
+          closeCode?: number;
+          sources?: WebSearchSource[];
+          searchEntryPoint?: SearchEntryPointChip[];
+        };
+
+        if (msg.type === "ready") {
+          isLiveConnectedRef.current = true;
+          setIsLiveConnected(true);
+          setIsConnecting(false);
+
+          const immediateFrame =
+            captureScreenFrameNow() || latestScreenFrameRef.current;
+          if (immediateFrame && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "video", data: immediateFrame }));
+          }
+
+          void startMicAudioCapture((base64) => {
+            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+              wsRef.current.send(
+                JSON.stringify({ type: "audio", data: base64 })
+              );
+            }
+          });
+        } else if (msg.type === "audio" && msg.data) {
+          handleLiveAudioOut(msg.data);
+        } else if (msg.type === "inputTranscript" && msg.text) {
+          handleInputTranscript(msg.text);
+        } else if (msg.type === "outputTranscript" && msg.text) {
+          handleOutputTranscript(msg.text);
+        } else if (msg.type === "sources" && Array.isArray(msg.sources)) {
+          setLiveSources(msg.sources);
+          if (Array.isArray(msg.searchEntryPoint)) {
+            setLiveSearchEntryPoint(msg.searchEntryPoint);
+          }
+        } else if (msg.type === "webSearchWarning" && msg.message) {
+          setWebSearchNotice(msg.message);
+        } else if (msg.type === "interrupted") {
+          handleInterrupted();
+        } else if (msg.type === "turnComplete") {
+          handleTurnComplete();
+        } else if (msg.type === "error") {
+          serverLiveErrorRef.current = true;
+          isThinkingRef.current = false;
+          const baseMsg =
+            msg.message ||
+            (languageRef.current === "en"
+              ? "Gemini Live connection error."
+              : "Erreur de connexion avec Gemini Live.");
+          const withCode =
+            typeof msg.closeCode === "number"
+              ? `${baseMsg} (code ${msg.closeCode})`
+              : baseMsg;
+          setErrorMessage(withCode);
+          stopLiveSession();
+        } else if (msg.type === "closed") {
+          const closeCodeNum =
+            typeof msg.code === "number" ? msg.code : undefined;
+          if (
+            !manualLiveStopRef.current &&
+            !serverLiveErrorRef.current &&
+            (!isLiveConnectedRef.current ||
+              (closeCodeNum && closeCodeNum !== 1000 && closeCodeNum !== 1005))
+          ) {
+            serverLiveErrorRef.current = true;
+            const detail = formatWebSocketCloseDetail(
+              closeCodeNum,
+              msg.reason,
+              languageRef.current
+            );
+            setErrorMessage(
+              languageRef.current === "en"
+                ? `Live WebSocket closed unexpectedly ${detail}`
+                : `Connexion WebSocket interrompue avec le serveur Live ${detail}`
+            );
+          }
+          stopLiveSession();
+        }
+      } catch {
+        // Ignore malformed WS message
+      }
+    };
+
+    ws.onerror = () => {
+      // Let onclose surface the exact WebSocket CloseEvent code & reason when possible;
+      // if socket never closes normally, ensure clean fallback in onclose.
+    };
+
+    ws.onclose = (event) => {
+      const wasConnected = isLiveConnectedRef.current;
+      const shouldReportUnexpected =
+        !manualLiveStopRef.current &&
+        !serverLiveErrorRef.current &&
+        (!wasConnected || (event.code !== 1000 && event.code !== 1005));
+
+      if (shouldReportUnexpected) {
+        const detail = formatWebSocketCloseDetail(
+          event.code,
+          event.reason,
+          languageRef.current
+        );
+        setErrorMessage(
+          languageRef.current === "en"
+            ? `Live WebSocket connection interrupted ${detail}`
+            : `Connexion WebSocket interrompue avec le serveur Live ${detail}`
+        );
+      }
+
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+      }
+      stopLiveSession();
+    };
+  }, [
+    appendTranscript,
+    captureScreenFrameNow,
+    flushPendingTranscripts,
+    isConnecting,
+    stopLiveSession,
+    talkingHeadRef,
+  ]);
+
+  const toggleMicMute = useCallback(() => {
+    setIsMicMuted((prev) => !prev);
+  }, []);
+
+  const stopScreenShare = useCallback(() => {
+    if (screenTimerRef.current !== null) {
+      window.clearInterval(screenTimerRef.current);
+      screenTimerRef.current = null;
+    }
+    if (screenStreamRef.current) {
+      for (const track of screenStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      screenStreamRef.current = null;
+    }
+    if (screenVideoRef.current) {
+      screenVideoRef.current.srcObject = null;
+      screenVideoRef.current = null;
+    }
+    latestScreenFrameRef.current = null;
+    setScreenPreviewUrl(null);
+    setIsWatchingScreen(false);
+  }, []);
+
+  const startScreenShare = useCallback(async () => {
+    if (screenStreamRef.current) return;
+    setErrorMessage(null);
+    const isEn = languageRef.current === "en";
+
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      setErrorMessage(
+        isEn
+          ? "Screen sharing is not supported in this browser."
+          : "Le partage d'écran n'est pas pris en charge par ce navigateur."
+      );
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          frameRate: { ideal: 2, max: 5 },
+        },
+        audio: false,
+      });
+
+      screenStreamRef.current = stream;
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        videoTrack.onended = () => {
+          stopScreenShare();
+        };
+      }
+
+      const videoEl = document.createElement("video");
+      videoEl.muted = true;
+      videoEl.playsInline = true;
+      videoEl.srcObject = stream;
+      screenVideoRef.current = videoEl;
+
+      const canvas = document.createElement("canvas");
+      screenCanvasRef.current = canvas;
+
+      await videoEl.play();
+      if (videoEl.readyState < 2 || videoEl.videoWidth === 0) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            videoEl.removeEventListener("loadeddata", done);
+            videoEl.removeEventListener("canplay", done);
+            resolve();
+          };
+          videoEl.addEventListener("loadeddata", done);
+          videoEl.addEventListener("canplay", done);
+          window.setTimeout(done, 1200);
+        });
+      }
+
+      const streamFrame = () => {
+        const base64 = captureScreenFrameNow();
+        if (!base64) return;
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: "video", data: base64 }));
+        }
+      };
+
+      streamFrame();
+      screenTimerRef.current = window.setInterval(streamFrame, 1500);
+      setIsWatchingScreen(true);
+    } catch (err) {
+      const name = err instanceof DOMException ? err.name : "";
+      if (name === "NotAllowedError") {
+        setErrorMessage(
+          isEn
+            ? "Screen sharing permission denied. You can re-enable it anytime."
+            : "Partage d'écran refusé. Vous pouvez le réactiver à tout moment."
+        );
+      } else if (name !== "AbortError") {
+        setErrorMessage(
+          isEn
+            ? "Unable to start screen sharing in this browser."
+            : "Impossible de démarrer le partage d'écran dans ce navigateur."
+        );
+      }
+      stopScreenShare();
+    }
+  }, [captureScreenFrameNow, stopScreenShare]);
+
+  const toggleScreenShare = useCallback(() => {
+    if (isWatchingScreen) {
+      stopScreenShare();
+    } else {
+      void startScreenShare();
+    }
+  }, [isWatchingScreen, startScreenShare, stopScreenShare]);
+
+  // Text input: routes through active Gemini Live WS if connected,
+  // else streaming /api/chat-live (expressive neural voice) or /api/chat (silent text)
+  const sendTextMessage = useCallback(
+    async (rawText: string) => {
+      const text = rawText.trim();
+      if (!text) return;
+
+      setErrorMessage(null);
+      setWebSearchNotice(null);
+      setLiveSources([]);
+      setLiveSearchEntryPoint([]);
+      setResponseTurnId((id) => id + 1);
+      appendTranscript("user", text);
+      setLiveSubtitle({
+        speaker: "user",
+        text,
+        updatedAt: Date.now(),
+      });
+
+      // Capture the freshest screen frame at the exact moment of sending
+      const freshFrame = screenVideoRef.current
+        ? captureScreenFrameNow() || latestScreenFrameRef.current
+        : latestScreenFrameRef.current;
+
+      if (
+        isLiveConnectedRef.current &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN
+      ) {
+        isThinkingRef.current = true;
+        if (freshFrame) {
+          wsRef.current.send(JSON.stringify({ type: "video", data: freshFrame }));
+        }
+        wsRef.current.send(JSON.stringify({ type: "text", text }));
+        return;
+      }
+
+      if (isLiveConnectedRef.current && directLiveSessionRef.current) {
+        isThinkingRef.current = true;
+        if (freshFrame) {
+          directLiveSessionRef.current.sendRealtimeInput({
+            video: { data: freshFrame, mimeType: "image/jpeg" },
+          });
+        }
+        directLiveSessionRef.current.sendRealtimeInput({ text });
+        return;
+      }
+
+      // Abort any prior in-flight chat/TTS/preview requests & stop active speech
+      chatAbortRef.current?.abort();
+      ttsAbortRef.current?.abort();
+      previewAbortRef.current?.abort();
+      setPreviewingVoice(null);
+      const chatAbort = new AbortController();
+      chatAbortRef.current = chatAbort;
+
+      talkingHeadRef.current?.stopSpeaking();
+      playerRef.current?.clear();
+      isThinkingRef.current = true;
+      setCompanionState("thinking");
+
+      try {
+        const history: Array<{ role: "user" | "model"; text: string }> =
+          transcriptsRef.current.slice(-14).map((t) => ({
+            role: t.role === "companion" ? "model" : "user",
+            text: t.text,
+          }));
+
+        if (shouldUseDirectGeminiClient()) {
+          if (speakTextRepliesRef.current) {
+            let rawReply = "";
+            let audioChunks = 0;
+            const directRes = await directChatLiveTurn({
+              message: text,
+              history,
+              systemInstruction: systemInstructionRef.current,
+              screenImageBase64: latestScreenFrameRef.current || undefined,
+              voiceName: voiceRef.current,
+              language: languageRef.current,
+              webSearchEnabled: webSearchEnabledRef.current,
+              signal: chatAbort.signal,
+              onPcmBase64: async (pcm) => {
+                audioChunks++;
+                isThinkingRef.current = false;
+                await streamPcmChunkToAvatar(pcm);
+              },
+              onTranscriptDelta: (delta) => {
+                if (!rawReply) setResponseTurnId((id) => id + 1);
+                isThinkingRef.current = false;
+                rawReply += delta;
+                const { cleanText, mood } = parseAndStripEmotionTags(rawReply);
+                if (mood) setAiMood(mood);
+                if (cleanText) {
+                  setLiveSubtitle({
+                    speaker: "companion",
+                    text: cleanText,
+                    updatedAt: Date.now(),
+                  });
+                }
+              },
+              onSources: (sources, sep) => {
+                if (sources.length > 0) setLiveSources(sources);
+                if (sep.length > 0) setLiveSearchEntryPoint(sep);
+              },
+            });
+            if (audioChunks > 0 && !chatAbort.signal.aborted) {
+              talkingHeadRef.current?.notifyStreamEnd();
+            }
+            if (directRes.webSearchNotice) {
+              setWebSearchNotice(directRes.webSearchNotice);
+            }
+            const { cleanText: reply, mood } = parseAndStripEmotionTags(
+              directRes.text || rawReply
+            );
+            if (mood) setAiMood(mood);
+            if (reply && !chatAbort.signal.aborted) {
+              appendTranscript("companion", reply);
+              setLiveSubtitle({
+                speaker: "companion",
+                text: reply,
+                updatedAt: Date.now(),
+              });
+            }
+          } else {
+            let rawReply = "";
+            const directRes = await directStreamChat({
+              message: text,
+              history,
+              systemInstruction: systemInstructionRef.current,
+              screenImageBase64: latestScreenFrameRef.current || undefined,
+              language: languageRef.current,
+              webSearchEnabled: webSearchEnabledRef.current,
+              signal: chatAbort.signal,
+              onChunk: (piece) => {
+                if (!rawReply) setResponseTurnId((id) => id + 1);
+                rawReply += piece;
+                const { cleanText, mood } = parseAndStripEmotionTags(rawReply);
+                if (mood) setAiMood(mood);
+                if (cleanText) {
+                  setLiveSubtitle({
+                    speaker: "companion",
+                    text: cleanText,
+                    updatedAt: Date.now(),
+                  });
+                }
+              },
+              onSources: (sources, sep) => {
+                if (sources.length > 0) setLiveSources(sources);
+                if (sep.length > 0) setLiveSearchEntryPoint(sep);
+              },
+            });
+            if (directRes.webSearchNotice) {
+              setWebSearchNotice(directRes.webSearchNotice);
+            }
+            const { cleanText: reply, mood } = parseAndStripEmotionTags(
+              directRes.text || rawReply
+            );
+            if (mood) setAiMood(mood);
+            if (reply && !chatAbort.signal.aborted) {
+              appendTranscript("companion", reply);
+              setLiveSubtitle({
+                speaker: "companion",
+                text: reply,
+                updatedAt: Date.now(),
+              });
+            }
+          }
+          return;
+        }
+
+        if (speakTextRepliesRef.current) {
+          const res = await fetch(buildApiUrl("/api/chat-live"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: chatAbort.signal,
+            body: JSON.stringify({
+              message: text,
+              history,
+              systemInstruction: systemInstructionRef.current,
+              screenImageBase64: latestScreenFrameRef.current || undefined,
+              voiceName: voiceRef.current,
+              language: languageRef.current,
+              webSearchEnabled: webSearchEnabledRef.current,
+            }),
+          });
+
+          if (!res.ok || !res.body) {
+            const errData = (await res.json().catch(() => ({}))) as {
+              error?: string;
+            };
+            throw new Error(
+              errData.error ||
+                (languageRef.current === "en"
+                  ? `Error while getting voice response from ${companionName}.`
+                  : `Erreur lors de la réponse vocale de ${companionName}.`)
+            );
+          }
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          let rawReply = "";
+          let audioChunks = 0;
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() ?? "";
+
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed.startsWith("data:")) continue;
+              const jsonPart = trimmed.slice(5).trim();
+              if (!jsonPart) continue;
+              const payload = JSON.parse(jsonPart) as {
+                pcmBase64?: string;
+                transcriptDelta?: string;
+                sources?: WebSearchSource[];
+                searchEntryPoint?: SearchEntryPointChip[];
+                webSearchNotice?: string;
+                done?: boolean;
+                text?: string;
+                error?: string;
+              };
+              if (payload.error) {
+                throw new Error(payload.error);
+              }
+              if (payload.webSearchNotice && !chatAbort.signal.aborted) {
+                setWebSearchNotice(payload.webSearchNotice);
+              }
+              if (
+                Array.isArray(payload.sources) &&
+                payload.sources.length > 0 &&
+                !chatAbort.signal.aborted
+              ) {
+                setLiveSources(payload.sources);
+              }
+              if (
+                Array.isArray(payload.searchEntryPoint) &&
+                payload.searchEntryPoint.length > 0 &&
+                !chatAbort.signal.aborted
+              ) {
+                setLiveSearchEntryPoint(payload.searchEntryPoint);
+              }
+              if (payload.pcmBase64 && !chatAbort.signal.aborted) {
+                audioChunks++;
+                isThinkingRef.current = false;
+                await streamPcmChunkToAvatar(payload.pcmBase64);
+              }
+              if (payload.transcriptDelta) {
+                if (!rawReply) {
+                  setResponseTurnId((id) => id + 1);
+                }
+                isThinkingRef.current = false;
+                rawReply += payload.transcriptDelta;
+                const { cleanText, mood } = parseAndStripEmotionTags(rawReply);
+                if (mood) {
+                  setAiMood(mood);
+                }
+                if (cleanText) {
+                  setLiveSubtitle({
+                    speaker: "companion",
+                    text: cleanText,
+                    updatedAt: Date.now(),
+                  });
+                }
+              }
+              if (payload.done && typeof payload.text === "string" && payload.text) {
+                rawReply = payload.text;
+              }
+            }
+          }
+
+          if (audioChunks > 0 && !chatAbort.signal.aborted) {
+            talkingHeadRef.current?.notifyStreamEnd();
+          }
+
+          const { cleanText: reply, mood } = parseAndStripEmotionTags(rawReply);
+          if (mood) {
+            setAiMood(mood);
+          }
+          if (reply && !chatAbort.signal.aborted) {
+            appendTranscript("companion", reply);
+            setLiveSubtitle({
+              speaker: "companion",
+              text: reply,
+              updatedAt: Date.now(),
+            });
+          }
+        } else {
+          const res = await fetch(buildApiUrl("/api/chat"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: chatAbort.signal,
+            body: JSON.stringify({
+              message: text,
+              history,
+              systemInstruction: systemInstructionRef.current,
+              screenImageBase64: latestScreenFrameRef.current || undefined,
+              language: languageRef.current,
+              webSearchEnabled: webSearchEnabledRef.current,
+              stream: true,
+            }),
+          });
+
+          if (!res.ok) {
+            const errData = (await res.json().catch(() => ({}))) as {
+              error?: string;
+            };
+            throw new Error(
+              errData.error ||
+                (languageRef.current === "en"
+                  ? `Error while getting response from ${companionName}.`
+                  : `Erreur lors de la réponse de ${companionName}.`)
+            );
+          }
+
+          let rawReply = "";
+          const contentType = res.headers.get("content-type") || "";
+          if (contentType.includes("text/event-stream") && res.body) {
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split("\n");
+              buffer = lines.pop() ?? "";
+
+              for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed.startsWith("data:")) continue;
+                const jsonPart = trimmed.slice(5).trim();
+                if (!jsonPart) continue;
+                const payload = JSON.parse(jsonPart) as {
+                  chunk?: string;
+                  done?: boolean;
+                  text?: string;
+                  sources?: WebSearchSource[];
+                  searchEntryPoint?: SearchEntryPointChip[];
+                  webSearchNotice?: string;
+                  error?: string;
+                };
+                if (payload.error) {
+                  throw new Error(payload.error);
+                }
+                if (payload.webSearchNotice && !chatAbort.signal.aborted) {
+                  setWebSearchNotice(payload.webSearchNotice);
+                }
+                if (
+                  Array.isArray(payload.sources) &&
+                  payload.sources.length > 0 &&
+                  !chatAbort.signal.aborted
+                ) {
+                  setLiveSources(payload.sources);
+                }
+                if (
+                  Array.isArray(payload.searchEntryPoint) &&
+                  payload.searchEntryPoint.length > 0 &&
+                  !chatAbort.signal.aborted
+                ) {
+                  setLiveSearchEntryPoint(payload.searchEntryPoint);
+                }
+                if (payload.chunk) {
+                  if (!rawReply) {
+                    setResponseTurnId((id) => id + 1);
+                  }
+                  rawReply += payload.chunk;
+                  const { cleanText, mood } = parseAndStripEmotionTags(rawReply);
+                  if (mood) {
+                    setAiMood(mood);
+                  }
+                  if (cleanText) {
+                    setLiveSubtitle({
+                      speaker: "companion",
+                      text: cleanText,
+                      updatedAt: Date.now(),
+                    });
+                  }
+                }
+                if (payload.done && typeof payload.text === "string") {
+                  rawReply = payload.text;
+                }
+              }
+            }
+          } else {
+            const data = (await res.json()) as {
+              text?: string;
+              sources?: WebSearchSource[];
+              searchEntryPoint?: SearchEntryPointChip[];
+              webSearchNotice?: string;
+            };
+            rawReply = data.text?.trim() || "";
+            if (data.webSearchNotice && !chatAbort.signal.aborted) {
+              setWebSearchNotice(data.webSearchNotice);
+            }
+            if (
+              Array.isArray(data.sources) &&
+              data.sources.length > 0 &&
+              !chatAbort.signal.aborted
+            ) {
+              setLiveSources(data.sources);
+            }
+            if (
+              Array.isArray(data.searchEntryPoint) &&
+              data.searchEntryPoint.length > 0 &&
+              !chatAbort.signal.aborted
+            ) {
+              setLiveSearchEntryPoint(data.searchEntryPoint);
+            }
+          }
+
+          const { cleanText: reply, mood } = parseAndStripEmotionTags(rawReply);
+          if (mood) {
+            setAiMood(mood);
+          }
+
+          if (reply && !chatAbort.signal.aborted) {
+            appendTranscript("companion", reply);
+            setLiveSubtitle({
+              speaker: "companion",
+              text: reply,
+              updatedAt: Date.now(),
+            });
+          }
+        }
+      } catch (err) {
+        const isAborted =
+          err instanceof DOMException && err.name === "AbortError";
+        if (!isAborted) {
+          setErrorMessage(
+            formatTransportError(err, languageRef.current, "chat")
+          );
+        }
+      } finally {
+        if (chatAbortRef.current === chatAbort) {
+          chatAbortRef.current = null;
+        }
+        isThinkingRef.current = false;
+        if (!headSpeakingRef.current && !playerRef.current?.isPlaying()) {
+          setCompanionState("idle");
+        }
+      }
+    },
+    [
+      appendTranscript,
+      captureScreenFrameNow,
+      companionName,
+      streamPcmChunkToAvatar,
+      talkingHeadRef,
+    ]
+  );
+
+  const previewVoice = useCallback(
+    async (targetVoice: VoiceName) => {
+      previewAbortRef.current?.abort();
+      const abort = new AbortController();
+      previewAbortRef.current = abort;
+      setPreviewingVoice(targetVoice);
+      setErrorMessage(null);
+
+      talkingHeadRef.current?.stopSpeaking();
+      playerRef.current?.clear();
+
+      try {
+        const previewLanguage = targetVoice.startsWith("fr-")
+          ? "fr"
+          : targetVoice.startsWith("en-")
+            ? "en"
+            : languageRef.current;
+
+        if (shouldUseDirectGeminiClient()) {
+          let directChunks = 0;
+          await directPreviewVoice({
+            voiceName: targetVoice,
+            companionName,
+            language: previewLanguage,
+            signal: abort.signal,
+            onPcmBase64: async (pcm) => {
+              directChunks++;
+              await streamPcmChunkToAvatar(pcm);
+            },
+          });
+          if (directChunks > 0 && !abort.signal.aborted) {
+            talkingHeadRef.current?.notifyStreamEnd();
+          }
+          return;
+        }
+
+        const res = await fetch(buildApiUrl("/api/voice/preview"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: abort.signal,
+          body: JSON.stringify({
+            voiceName: targetVoice,
+            companionName,
+            language: previewLanguage,
+          }),
+        });
+
+        if (!res.ok || !res.body) {
+          const errData = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          throw new Error(errData.error || "Impossible de tester cette voix.");
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let chunks = 0;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith("data:")) continue;
+            const jsonPart = trimmed.slice(5).trim();
+            if (!jsonPart) continue;
+            const payload = JSON.parse(jsonPart) as {
+              pcmBase64?: string;
+              error?: string;
+            };
+            if (payload.error) {
+              throw new Error(payload.error);
+            }
+            if (payload.pcmBase64 && !abort.signal.aborted) {
+              chunks++;
+              await streamPcmChunkToAvatar(payload.pcmBase64);
+            }
+          }
+        }
+
+        if (chunks > 0 && !abort.signal.aborted) {
+          talkingHeadRef.current?.notifyStreamEnd();
+        }
+      } catch (err) {
+        const isAborted =
+          err instanceof DOMException && err.name === "AbortError";
+        if (!isAborted) {
+          setErrorMessage(
+            formatTransportError(err, languageRef.current, "voice")
+          );
+        }
+      } finally {
+        if (previewAbortRef.current === abort) {
+          previewAbortRef.current = null;
+          setPreviewingVoice(null);
+        }
+      }
+    },
+    [companionName, streamPcmChunkToAvatar, talkingHeadRef]
+  );
+
+  const toggleSpeakTextReplies = useCallback(() => {
+    setSpeakTextReplies((prev) => {
+      if (prev) {
+        ttsAbortRef.current?.abort();
+        ttsAbortRef.current = null;
+        previewAbortRef.current?.abort();
+        previewAbortRef.current = null;
+        setPreviewingVoice(null);
+        talkingHeadRef.current?.stopSpeaking();
+        playerRef.current?.clear();
+      }
+      return !prev;
+    });
+  }, [talkingHeadRef]);
+
+  const clearTranscripts = useCallback(() => {
+    setTranscripts([]);
+    setLiveSubtitle(null);
+    setLiveSources([]);
+    setLiveSearchEntryPoint([]);
+    setWebSearchNotice(null);
+  }, []);
+
+  // Automatically reconnect active Gemini Live session if spoken language or voice switches mid-call
+  useEffect(() => {
+    const langChanged = prevLanguageRef.current !== language;
+    const voiceChanged = prevVoiceRef.current !== voice;
+    prevLanguageRef.current = language;
+    prevVoiceRef.current = voice;
+
+    if ((!langChanged && !voiceChanged) || !isLiveConnectedRef.current) return;
+
+    stopLiveSession();
+    const timer = window.setTimeout(() => {
+      void startLiveSession();
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [language, voice, startLiveSession, stopLiveSession]);
+
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      stopLiveSession();
+      stopScreenShare();
+      playerRef.current?.dispose();
+    };
+  }, [stopLiveSession, stopScreenShare]);
+
+  return {
+    isLiveConnected,
+    isConnecting,
+    isMicMuted,
+    companionState,
+    audioLevel,
+    aiMood,
+    isWatchingScreen,
+    screenPreviewUrl,
+    liveSubtitle,
+    liveSources,
+    liveSearchEntryPoint,
+    responseTurnId,
+    webSearchNotice,
+    clearWebSearchNotice,
+    clearWebSources,
+    transcripts,
+    errorMessage,
+    clearError,
+    startLiveSession,
+    stopLiveSession,
+    toggleMicMute,
+    sendTextMessage,
+    previewVoice,
+    previewingVoice,
+    toggleScreenShare,
+    stopScreenShare,
+    clearTranscripts,
+    speakTextReplies,
+    toggleSpeakTextReplies,
+    handleHeadSpeechStateChange,
+    handleHeadAudioLevelChange,
+  };
+}

@@ -1,0 +1,11 @@
+{
+  "name": "Aura — Compagnon IA de Bureau",
+  "description": "Compagnon IA de bureau réaliste avec conversation vocale temps réel Gemini Live, partage d'écran, génération d'avatar et mémoire persistante.",
+  "requestFramePermissions": [
+    "microphone",
+    "display-capture"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

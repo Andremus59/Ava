@@ -1,0 +1,742 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, Globe, X } from "lucide-react";
+import {
+  TalkingHeadAvatar,
+  type TalkingHeadHandle,
+} from "./components/TalkingHeadAvatar";
+import { ControlDock } from "./components/ControlDock";
+import { ScreenWatchIndicator } from "./components/ScreenWatchIndicator";
+import { SettingsDrawer } from "./components/SettingsDrawer";
+import { SubtitleBar } from "./components/SubtitleBar";
+import { useCompanionLive } from "./hooks/useCompanionLive";
+import type {
+  AvatarModelConfig,
+  BackdropMode,
+  CompanionMemoryData,
+  CompanionMood,
+  CompanionSettings,
+} from "./types/companion";
+import { resolveCompanionMood } from "./utils/emotionParser";
+import { UI_COPY } from "./utils/i18n";
+import type { ShapeKeyInspectionResult } from "./utils/shapeKeyMapper";
+import {
+  AVATURN_PRESET_MODEL,
+  DEFAULT_CUSTOM_INSTRUCTIONS_EN,
+  DEFAULT_CUSTOM_INSTRUCTIONS_FR,
+  DEFAULT_MEMORY,
+  DEFAULT_MODEL_CONFIG,
+  DEFAULT_SETTINGS,
+  buildDynamicSystemInstruction,
+  clearStoredModelsDB,
+  deleteLocalGlbModel,
+  getDefaultVoiceForLanguage,
+  isEnglishVoice,
+  isFrenchVoice,
+  loadLocalGlbModels,
+  loadMemory,
+  loadSettings,
+  saveLocalGlbModel,
+  saveMemory,
+  saveSettings,
+} from "./utils/storage";
+
+const BACKDROP_STYLES: Record<BackdropMode, string> = {
+  transparent: "bg-transparent",
+  pitch: "bg-[#000000]",
+  obsidian: "bg-[#08090B]",
+  chroma: "bg-[#00FF00]",
+};
+
+export default function App() {
+  const [settings, setSettings] = useState<CompanionSettings>(() =>
+    loadSettings()
+  );
+  const [memory, setMemory] = useState<CompanionMemoryData>(() => loadMemory());
+  const [localModels, setLocalModels] = useState<AvatarModelConfig[]>([]);
+  const [localModelsLoaded, setLocalModelsLoaded] = useState(false);
+  const [manualMood, setManualMood] = useState<CompanionMood | null>(null);
+  const [shapeKeyInfo, setShapeKeyInfo] =
+    useState<ShapeKeyInspectionResult | null>(null);
+  const [shapeKeyOverrides, setShapeKeyOverrides] = useState<
+    Record<string, number>
+  >({});
+
+  // UI visibility states (drawer closed by default; controls appear on hover)
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [isStageHovered, setIsStageHovered] = useState(false);
+  const [textInputOpen, setTextInputOpen] = useState(false);
+
+  const talkingHeadRef = useRef<TalkingHeadHandle | null>(null);
+
+  // Hydrate saved local .glb models from IndexedDB on startup
+  useEffect(() => {
+    let active = true;
+    void loadLocalGlbModels()
+      .then((loaded) => {
+        if (active) {
+          setLocalModels(loaded);
+          setLocalModelsLoaded(true);
+        } else {
+          loaded.forEach((m) => URL.revokeObjectURL(m.url));
+        }
+      })
+      .catch(() => {
+        if (active) setLocalModelsLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Revoke object URLs on unmount
+  const localModelsRef = useRef(localModels);
+  useEffect(() => {
+    localModelsRef.current = localModels;
+  }, [localModels]);
+
+  useEffect(() => {
+    return () => {
+      localModelsRef.current.forEach((m) => {
+        if (m.url.startsWith("blob:")) {
+          URL.revokeObjectURL(m.url);
+        }
+      });
+    };
+  }, []);
+
+  // Persist settings and memory automatically
+  useEffect(() => {
+    saveSettings(settings);
+  }, [settings]);
+
+  useEffect(() => {
+    saveMemory(memory);
+  }, [memory]);
+
+  const models = useMemo<AvatarModelConfig[]>(() => {
+    const isEn = settings.language === "en";
+    const defaultLabel = isEn
+      ? "Current avatar (Default)"
+      : DEFAULT_MODEL_CONFIG.label;
+    const avaturnLabel = isEn
+      ? "Realistic (Avaturn)"
+      : AVATURN_PRESET_MODEL.label;
+    const customLabel = isEn
+      ? "Custom model (URL)"
+      : "Modèle personnalisé (URL)";
+
+    const list: AvatarModelConfig[] = [
+      { ...DEFAULT_MODEL_CONFIG, label: defaultLabel },
+      { ...AVATURN_PRESET_MODEL, label: avaturnLabel },
+    ];
+    if (settings.customModelUrl.trim()) {
+      list.push({
+        id: "custom-url-model",
+        label: customLabel,
+        source: "url",
+        url: settings.customModelUrl.trim(),
+        body: "F",
+        baseline: { headRotateX: -0.04 },
+        createdAt: new Date(0).toISOString(),
+      });
+    }
+    return [...list, ...localModels];
+  }, [localModels, settings.customModelUrl, settings.language]);
+
+  const activeModel = useMemo(() => {
+    return (
+      models.find((m) => m.id === settings.activeModelId) ?? models[0]
+    );
+  }, [models, settings.activeModelId]);
+
+  const deferModelLoad =
+    settings.activeModelId.startsWith("local-glb-") && !localModelsLoaded;
+
+  const systemInstruction = useMemo(
+    () => buildDynamicSystemInstruction(settings, memory),
+    [settings, memory]
+  );
+
+  const {
+    isLiveConnected,
+    isConnecting,
+    isMicMuted,
+    companionState,
+    audioLevel,
+    aiMood,
+    isWatchingScreen,
+    screenPreviewUrl,
+    liveSubtitle,
+    liveSources,
+    liveSearchEntryPoint,
+    responseTurnId,
+    webSearchNotice,
+    clearWebSearchNotice,
+    clearWebSources,
+    transcripts,
+    errorMessage,
+    clearError,
+    startLiveSession,
+    stopLiveSession,
+    toggleMicMute,
+    sendTextMessage,
+    previewVoice,
+    previewingVoice,
+    toggleScreenShare,
+    stopScreenShare,
+    clearTranscripts,
+    speakTextReplies,
+    toggleSpeakTextReplies,
+    handleHeadSpeechStateChange,
+    handleHeadAudioLevelChange,
+  } = useCompanionLive({
+    systemInstruction,
+    voice: settings.voice,
+    language: settings.language,
+    companionName: settings.name,
+    webSearchEnabled: settings.webSearchEnabled,
+    talkingHeadRef,
+  });
+
+  const activeMood = useMemo(
+    () =>
+      resolveCompanionMood({
+        manualMood,
+        state: companionState,
+        aiMood,
+      }),
+    [aiMood, companionState, manualMood]
+  );
+
+  const handleToggleLanguage = useCallback(() => {
+    setSettings((prev) => {
+      const nextLang = prev.language === "fr" ? "en" : "fr";
+      const nextInstructions =
+        nextLang === "en" &&
+        prev.personality.customInstructions === DEFAULT_CUSTOM_INSTRUCTIONS_FR
+          ? DEFAULT_CUSTOM_INSTRUCTIONS_EN
+          : nextLang === "fr" &&
+              prev.personality.customInstructions ===
+                DEFAULT_CUSTOM_INSTRUCTIONS_EN
+            ? DEFAULT_CUSTOM_INSTRUCTIONS_FR
+            : prev.personality.customInstructions;
+
+      const nextVoice =
+        (nextLang === "en" && !isEnglishVoice(prev.voice)) ||
+        (nextLang === "fr" && !isFrenchVoice(prev.voice))
+          ? getDefaultVoiceForLanguage(nextLang)
+          : prev.voice;
+
+      return {
+        ...prev,
+        language: nextLang,
+        voice: nextVoice,
+        personality: {
+          ...prev.personality,
+          customInstructions: nextInstructions,
+        },
+      };
+    });
+  }, []);
+
+  const handleChangeShapeKeyOverride = useCallback(
+    (key: string, value: number | null) => {
+      setShapeKeyOverrides((prev) => {
+        const next = { ...prev };
+        if (value === null) {
+          delete next[key];
+        } else {
+          next[key] = value;
+        }
+        return next;
+      });
+      talkingHeadRef.current?.setShapeKeyOverride(key, value);
+    },
+    []
+  );
+
+  const handleResetShapeKeyOverrides = useCallback(() => {
+    setShapeKeyOverrides({});
+    talkingHeadRef.current?.clearShapeKeyOverrides();
+  }, []);
+
+  const handleSelectModel = useCallback((id: string) => {
+    setShapeKeyOverrides({});
+    talkingHeadRef.current?.clearShapeKeyOverrides();
+    setSettings((prev) => ({
+      ...prev,
+      activeModelId: id,
+    }));
+  }, []);
+
+  const handleApplyCustomModelUrl = useCallback((url: string) => {
+    setShapeKeyOverrides({});
+    talkingHeadRef.current?.clearShapeKeyOverrides();
+    setSettings((prev) => ({
+      ...prev,
+      customModelUrl: url,
+      activeModelId: "custom-url-model",
+    }));
+  }, []);
+
+  const handleUploadLocalGlb = useCallback(async (file: File) => {
+    const buffer = await file.arrayBuffer();
+    const id = `local-glb-${Date.now()}`;
+    const label = file.name.replace(/\.(glb|gltf)$/i, "");
+    const saved = await saveLocalGlbModel({
+      id,
+      label,
+      fileName: file.name,
+      buffer,
+    });
+    setShapeKeyOverrides({});
+    talkingHeadRef.current?.clearShapeKeyOverrides();
+    setLocalModels((prev) => [saved, ...prev]);
+    setSettings((prev) => ({
+      ...prev,
+      activeModelId: saved.id,
+    }));
+  }, []);
+
+  const handleDeleteLocalModel = useCallback(async (id: string) => {
+    await deleteLocalGlbModel(id);
+    setLocalModels((prev) => {
+      const target = prev.find((m) => m.id === id);
+      if (target?.url.startsWith("blob:")) {
+        URL.revokeObjectURL(target.url);
+      }
+      return prev.filter((m) => m.id !== id);
+    });
+    setSettings((prev) => ({
+      ...prev,
+      activeModelId:
+        prev.activeModelId === id
+          ? DEFAULT_MODEL_CONFIG.id
+          : prev.activeModelId,
+    }));
+  }, []);
+
+  const handleResetDefaultModel = useCallback(() => {
+    setShapeKeyOverrides({});
+    talkingHeadRef.current?.clearShapeKeyOverrides();
+    setSettings((prev) => ({
+      ...prev,
+      activeModelId: DEFAULT_MODEL_CONFIG.id,
+    }));
+  }, []);
+
+  const handleResetAll = useCallback(async () => {
+    stopLiveSession();
+    stopScreenShare();
+    clearTranscripts();
+    await clearStoredModelsDB();
+    localModelsRef.current.forEach((m) => {
+      if (m.url.startsWith("blob:")) URL.revokeObjectURL(m.url);
+    });
+    setLocalModels([]);
+    setManualMood(null);
+    setShapeKeyOverrides({});
+    talkingHeadRef.current?.clearShapeKeyOverrides();
+    setSettings(DEFAULT_SETTINGS);
+    setMemory(DEFAULT_MEMORY);
+  }, [clearTranscripts, stopLiveSession, stopScreenShare]);
+
+  // Escape key closes open panels cleanly
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (settingsOpen) setSettingsOpen(false);
+        else if (textInputOpen) setTextInputOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [settingsOpen, textInputOpen]);
+
+  const hoveredRegionsRef = useRef<Set<string>>(new Set());
+  const hideControlsTimerRef = useRef<number | null>(null);
+  const lastIgnoreMouseRef = useRef<boolean | null>(null);
+  const settingsOpenRef = useRef(settingsOpen);
+
+  const syncElectronClickThrough = useCallback(() => {
+    // Settings drawer always takes click-capture priority when open
+    if (settingsOpenRef.current) {
+      if (lastIgnoreMouseRef.current !== false) {
+        lastIgnoreMouseRef.current = false;
+        window.electronAPI?.setIgnoreMouseEvents?.(false);
+      }
+      return;
+    }
+
+    const hasHoveredRegion = hoveredRegionsRef.current.size > 0;
+    const shouldIgnore = !hasHoveredRegion;
+    if (lastIgnoreMouseRef.current === shouldIgnore) return;
+    lastIgnoreMouseRef.current = shouldIgnore;
+    if (shouldIgnore) {
+      window.electronAPI?.setIgnoreMouseEvents?.(true, { forward: true });
+    } else {
+      window.electronAPI?.setIgnoreMouseEvents?.(false);
+    }
+  }, []);
+
+  const enterInteractiveRegion = useCallback(
+    (region: string) => {
+      if (hideControlsTimerRef.current !== null) {
+        window.clearTimeout(hideControlsTimerRef.current);
+        hideControlsTimerRef.current = null;
+      }
+      hoveredRegionsRef.current.add(region);
+      setIsStageHovered(true);
+      syncElectronClickThrough();
+    },
+    [syncElectronClickThrough]
+  );
+
+  const leaveInteractiveRegion = useCallback(
+    (region: string) => {
+      hoveredRegionsRef.current.delete(region);
+      syncElectronClickThrough();
+      if (hoveredRegionsRef.current.size === 0 && !settingsOpenRef.current) {
+        if (hideControlsTimerRef.current !== null) {
+          window.clearTimeout(hideControlsTimerRef.current);
+        }
+        hideControlsTimerRef.current = window.setTimeout(() => {
+          hideControlsTimerRef.current = null;
+          if (hoveredRegionsRef.current.size === 0 && !settingsOpenRef.current) {
+            setIsStageHovered(false);
+          }
+        }, 240);
+      }
+    },
+    [syncElectronClickThrough]
+  );
+
+  const onBustEnter = useCallback(
+    () => enterInteractiveRegion("bust"),
+    [enterInteractiveRegion]
+  );
+  const onBustLeave = useCallback(
+    () => leaveInteractiveRegion("bust"),
+    [leaveInteractiveRegion]
+  );
+  const onSubtitlesEnter = useCallback(
+    () => enterInteractiveRegion("subtitles"),
+    [enterInteractiveRegion]
+  );
+  const onSubtitlesLeave = useCallback(
+    () => leaveInteractiveRegion("subtitles"),
+    [leaveInteractiveRegion]
+  );
+  const onControlsEnter = useCallback(
+    () => enterInteractiveRegion("controls"),
+    [enterInteractiveRegion]
+  );
+  const onControlsLeave = useCallback(
+    () => leaveInteractiveRegion("controls"),
+    [leaveInteractiveRegion]
+  );
+  const onTopBarEnter = useCallback(
+    () => enterInteractiveRegion("top-bar"),
+    [enterInteractiveRegion]
+  );
+  const onTopBarLeave = useCallback(
+    () => leaveInteractiveRegion("top-bar"),
+    [leaveInteractiveRegion]
+  );
+  const onSettingsEnter = useCallback(
+    () => enterInteractiveRegion("settings"),
+    [enterInteractiveRegion]
+  );
+  const onSettingsLeave = useCallback(
+    () => leaveInteractiveRegion("settings"),
+    [leaveInteractiveRegion]
+  );
+
+  const handleClearError = useCallback(() => {
+    hoveredRegionsRef.current.delete("top-bar");
+    clearError();
+    syncElectronClickThrough();
+  }, [clearError, syncElectronClickThrough]);
+
+  const hasTopBarItems =
+    isWatchingScreen || settings.webSearchEnabled || Boolean(errorMessage);
+
+  // Clean "top-bar" systematically when errorMessage becomes null (even when unmounted mid-hover)
+  useEffect(() => {
+    if (!errorMessage) {
+      leaveInteractiveRegion("top-bar");
+    }
+  }, [errorMessage, leaveInteractiveRegion]);
+
+  useEffect(() => {
+    if (!hasTopBarItems) {
+      leaveInteractiveRegion("top-bar");
+    }
+  }, [hasTopBarItems, leaveInteractiveRegion]);
+
+  // Prioritize click capture whenever SettingsDrawer opens or closes
+  useEffect(() => {
+    settingsOpenRef.current = settingsOpen;
+    if (!settingsOpen) {
+      hoveredRegionsRef.current.delete("settings");
+    }
+    syncElectronClickThrough();
+  }, [settingsOpen, syncElectronClickThrough]);
+
+  useEffect(() => {
+    syncElectronClickThrough();
+    return () => {
+      if (hideControlsTimerRef.current !== null) {
+        window.clearTimeout(hideControlsTimerRef.current);
+      }
+    };
+  }, [syncElectronClickThrough]);
+
+  const isOverlayMode =
+    typeof window !== "undefined" &&
+    (window.location.search.includes("overlay=1") ||
+      Boolean(window.electronAPI) ||
+      window.location.protocol === "file:");
+  const isTransparentOverlay =
+    settings.display.backdropMode === "transparent" &&
+    !settings.display.compactWindowFrame;
+  const backdropClass = BACKDROP_STYLES[settings.display.backdropMode];
+  const outerBackdropClass =
+    isOverlayMode && settings.display.backdropMode === "transparent"
+      ? "bg-transparent"
+      : settings.display.backdropMode === "chroma"
+        ? "bg-[#00FF00]"
+        : settings.display.backdropMode === "pitch"
+          ? "bg-[#000000]"
+          : "bg-[radial-gradient(circle_at_50%_40%,#151822_0%,#06070A_78%)]";
+
+  const controlsVisible =
+    isStageHovered || settings.display.pinControls || textInputOpen;
+  const copy = UI_COPY[settings.language];
+
+  const stageContent = (
+    <div
+      onMouseEnter={!isTransparentOverlay ? () => setIsStageHovered(true) : undefined}
+      onMouseLeave={!isTransparentOverlay ? () => setIsStageHovered(false) : undefined}
+      onTouchStart={() => setIsStageHovered(true)}
+      className={`relative flex h-full w-full flex-col items-center justify-between overflow-hidden px-2.5 py-2 sm:px-4 sm:py-4 transition-colors duration-300 ${
+        isTransparentOverlay ? "pointer-events-none" : "pointer-events-auto"
+      } ${backdropClass}`}
+    >
+      {/* Top Bar Area: Screen Watch Indicator, Web Search Indicator & Error Alert */}
+      <div
+        className={`pointer-events-none z-30 flex w-full flex-col items-center gap-1.5 ${
+          hasTopBarItems ? "min-h-[30px]" : "min-h-0"
+        }`}
+      >
+        <div
+          onMouseEnter={hasTopBarItems ? onTopBarEnter : undefined}
+          onMouseLeave={hasTopBarItems ? onTopBarLeave : undefined}
+          className={`flex flex-wrap items-center justify-center gap-2 ${
+            isWatchingScreen || settings.webSearchEnabled
+              ? "pointer-events-auto"
+              : "pointer-events-none"
+          }`}
+        >
+          <ScreenWatchIndicator
+            isWatching={isWatchingScreen}
+            previewUrl={screenPreviewUrl}
+            companionName={settings.name}
+            language={settings.language}
+            onStop={stopScreenShare}
+          />
+
+          {settings.webSearchEnabled && (
+            <div className="app-no-drag flex items-center gap-2 rounded-xl border border-[#E2B887]/35 bg-zinc-950/88 px-2.5 py-1.5 text-xs text-zinc-200 shadow-lg backdrop-blur-md">
+              <span className="relative flex h-2 w-2">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#E2B887] opacity-70" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-[#E2B887]" />
+              </span>
+              <Globe className="h-3.5 w-3.5 text-[#E2B887]" aria-hidden="true" />
+              <span className="font-medium tracking-wide text-zinc-200">
+                {copy.webSearchBadge}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  clearWebSearchNotice();
+                  setSettings((prev) => ({
+                    ...prev,
+                    webSearchEnabled: false,
+                  }));
+                }}
+                title={copy.webSearchOnTitle}
+                aria-label={copy.webSearchOnTitle}
+                className="ml-0.5 rounded-lg border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                {copy.stop}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {errorMessage && (
+          <div
+            role="alert"
+            onMouseEnter={onTopBarEnter}
+            onMouseLeave={onTopBarLeave}
+            className="app-no-drag pointer-events-auto flex max-w-[calc(100vw-20px)] sm:max-w-md items-center gap-2 rounded-xl border border-red-400/30 bg-zinc-950/95 px-3 py-1.5 text-[11px] sm:text-xs text-red-200 shadow-xl"
+          >
+            <AlertCircle
+              className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0 text-red-400"
+              aria-hidden="true"
+            />
+            <span className="flex-1 leading-snug">{errorMessage}</span>
+            <button
+              type="button"
+              onClick={handleClearError}
+              aria-label={copy.closeAlert}
+              className="shrink-0 text-zinc-400 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Center Focal Anchor: Real-Time 3D TalkingHead Avatar */}
+      <main className="pointer-events-none flex min-h-0 flex-1 items-center justify-center">
+        <div
+          onMouseEnter={onBustEnter}
+          onMouseLeave={onBustLeave}
+          onTouchStart={() => setIsStageHovered(true)}
+          className="pointer-events-auto relative flex flex-col items-center justify-center"
+        >
+          <TalkingHeadAvatar
+            ref={talkingHeadRef}
+            name={settings.name}
+            language={settings.language}
+            modelId={activeModel.id}
+            modelUrl={activeModel.url}
+            modelBody={activeModel.body}
+            modelBaseline={activeModel.baseline}
+            deferLoad={deferModelLoad}
+            framing={settings.display.avatarFraming}
+            cameraZoom={settings.display.cameraZoom}
+            cameraOffsetY={settings.display.cameraOffsetY}
+            size={settings.display.avatarSize}
+            state={companionState}
+            mood={activeMood}
+            audioLevel={audioLevel}
+            isLiveConnected={isLiveConnected}
+            isConnecting={isConnecting}
+            onSpeechStateChange={handleHeadSpeechStateChange}
+            onAudioLevelChange={handleHeadAudioLevelChange}
+            onShapeKeysDetected={setShapeKeyInfo}
+            onResetDefaultModel={handleResetDefaultModel}
+          />
+        </div>
+      </main>
+
+      {/* Bottom Area: Discreet Subtitles & Hover-Only Minimalist Control Dock */}
+      <div className="pointer-events-none z-30 flex w-full shrink-0 flex-col items-center gap-1.5 sm:gap-2.5 pb-0.5 sm:pb-1">
+        <SubtitleBar
+          visible={settings.display.showSubtitles}
+          subtitle={liveSubtitle}
+          companionName={settings.name}
+          language={settings.language}
+          sources={liveSources}
+          searchEntryPoint={liveSearchEntryPoint}
+          responseTurnId={responseTurnId}
+          webSearchNotice={webSearchNotice}
+          onClearSources={clearWebSources}
+          onHoverEnter={onSubtitlesEnter}
+          onHoverLeave={onSubtitlesLeave}
+        />
+
+        <ControlDock
+          visible={controlsVisible}
+          language={settings.language}
+          onToggleLanguage={handleToggleLanguage}
+          isLiveConnected={isLiveConnected}
+          isConnecting={isConnecting}
+          isMicMuted={isMicMuted}
+          isWatchingScreen={isWatchingScreen}
+          webSearchEnabled={settings.webSearchEnabled}
+          showSubtitles={settings.display.showSubtitles}
+          textInputOpen={textInputOpen}
+          onToggleTextInput={() => setTextInputOpen((v) => !v)}
+          onStartLive={() => void startLiveSession()}
+          onStopLive={stopLiveSession}
+          onToggleMute={toggleMicMute}
+          onToggleScreenShare={toggleScreenShare}
+          onToggleWebSearch={() => {
+            clearWebSearchNotice();
+            setSettings((prev) => ({
+              ...prev,
+              webSearchEnabled: !prev.webSearchEnabled,
+            }));
+          }}
+          onToggleSubtitles={() =>
+            setSettings((prev) => ({
+              ...prev,
+              display: {
+                ...prev.display,
+                showSubtitles: !prev.display.showSubtitles,
+              },
+            }))
+          }
+          onOpenSettings={() => setSettingsOpen(true)}
+          onSendText={(txt) => void sendTextMessage(txt)}
+          speakTextReplies={speakTextReplies}
+          onToggleSpeakTextReplies={toggleSpeakTextReplies}
+          onHoverEnter={onControlsEnter}
+          onHoverLeave={onControlsLeave}
+        />
+      </div>
+    </div>
+  );
+
+  return (
+    <div
+      className={`relative flex h-screen w-screen items-center justify-center overflow-hidden ${
+        isTransparentOverlay ? "pointer-events-none" : "pointer-events-auto"
+      } ${outerBackdropClass}`}
+    >
+      {settings.display.compactWindowFrame ? (
+        <div className="pointer-events-auto relative h-[600px] w-[430px] max-h-[94vh] max-w-[94vw] overflow-hidden rounded-[28px] border border-white/12 shadow-[0_32px_90px_rgba(0,0,0,0.9)]">
+          {stageContent}
+        </div>
+      ) : (
+        stageContent
+      )}
+
+      {/* Customization & Memory Slide-Over Drawer (closed by default) */}
+      <SettingsDrawer
+        isOpen={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={settings}
+        onUpdateSettings={setSettings}
+        memory={memory}
+        onUpdateMemory={setMemory}
+        models={models}
+        activeModel={activeModel}
+        onSelectModel={handleSelectModel}
+        onApplyCustomModelUrl={handleApplyCustomModelUrl}
+        onUploadLocalGlb={handleUploadLocalGlb}
+        onDeleteLocalModel={handleDeleteLocalModel}
+        onResetDefaultModel={handleResetDefaultModel}
+        manualMood={manualMood}
+        activeMood={activeMood}
+        onSelectManualMood={setManualMood}
+        shapeKeyInfo={shapeKeyInfo}
+        shapeKeyOverrides={shapeKeyOverrides}
+        onChangeShapeKeyOverride={handleChangeShapeKeyOverride}
+        onResetShapeKeyOverrides={handleResetShapeKeyOverrides}
+        systemInstructionPreview={systemInstruction}
+        transcripts={transcripts}
+        onResetAll={handleResetAll}
+        isLiveConnected={isLiveConnected}
+        onPreviewVoice={(v) => void previewVoice(v)}
+        previewingVoice={previewingVoice}
+        onHoverEnter={onSettingsEnter}
+        onHoverLeave={onSettingsLeave}
+      />
+    </div>
+  );
+}

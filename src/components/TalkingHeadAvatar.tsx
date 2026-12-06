@@ -1,0 +1,1322 @@
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
+import * as THREE from "three";
+import {
+  TalkingHead,
+  type TalkingHeadAvatarConfig,
+  type TalkingHeadMoodConfig,
+  type TalkingHeadMorphTarget,
+} from "@met4citizen/talkinghead";
+import { LipsyncFr } from "@met4citizen/talkinghead/modules/lipsync-fr.mjs";
+import { LipsyncEn } from "@met4citizen/talkinghead/modules/lipsync-en.mjs";
+import playbackWorkletUrl from "@met4citizen/talkinghead/modules/playback-worklet.js?url";
+import { AlertTriangle, Loader2, RotateCcw } from "lucide-react";
+import type {
+  AvatarFraming,
+  AvatarSize,
+  CompanionLanguage,
+  CompanionMood,
+  CompanionState,
+} from "../types/companion";
+import { DEFAULT_GLB_MODEL_URL, FALLBACK_PORTRAIT_URL } from "../utils/storage";
+import { MOOD_LABELS, STATE_LABELS, UI_COPY } from "../utils/i18n";
+import {
+  applyCompatibilityAliasesToTalkingHead,
+  ensureTalkingHeadBoneCompatibility,
+  inspectAndMapGltfShapeKeys,
+  type ShapeKeyInspectionResult,
+} from "../utils/shapeKeyMapper";
+
+export interface TalkingHeadHandle {
+  streamPcmBase64: (base64: string) => Promise<void>;
+  notifyStreamEnd: () => void;
+  speakWavBase64: (wavBase64: string) => Promise<void>;
+  stopSpeaking: () => void;
+  setMood: (mood: CompanionMood) => void;
+  setView: (framing: AvatarFraming) => void;
+  setShapeKeyOverride: (key: string, value: number | null) => void;
+  clearShapeKeyOverrides: () => void;
+}
+
+export interface TalkingHeadAvatarProps {
+  name: string;
+  language: CompanionLanguage;
+  modelId?: string;
+  modelUrl: string;
+  modelBody?: "M" | "F";
+  modelBaseline?: Record<string, number>;
+  deferLoad?: boolean;
+  framing: AvatarFraming;
+  cameraZoom: number;
+  cameraOffsetY: number;
+  size: AvatarSize;
+  state: CompanionState;
+  mood: CompanionMood;
+  audioLevel: number;
+  isLiveConnected?: boolean;
+  isConnecting?: boolean;
+  onSpeechStateChange?: (isSpeaking: boolean) => void;
+  onAudioLevelChange?: (level: number) => void;
+  onShapeKeysDetected?: (info: ShapeKeyInspectionResult | null) => void;
+  onResetDefaultModel?: () => void;
+}
+
+const SIZE_CLASSES: Record<AvatarSize, string> = {
+  compact:
+    "h-[min(340px,calc(100vh-128px))] w-[min(280px,calc(100vw-20px))] sm:h-[min(380px,calc(100vh-140px))] sm:w-[320px]",
+  medium:
+    "h-[min(430px,calc(100vh-122px))] w-[min(340px,calc(100vw-20px))] sm:h-[min(500px,calc(100vh-140px))] sm:w-[400px]",
+  large:
+    "h-[min(520px,calc(100vh-114px))] w-[min(400px,calc(100vw-20px))] sm:h-[min(600px,calc(100vh-140px))] sm:w-[480px]",
+};
+
+const MOUTH_MORPH_KEYS = [
+  "jawOpen",
+  "mouthOpen",
+  "mouthFunnel",
+  "mouthPucker",
+  "mouthStretchLeft",
+  "mouthStretchRight",
+  "mouthUpperUpLeft",
+  "mouthUpperUpRight",
+  "viseme_aa",
+  "viseme_E",
+  "viseme_O",
+] as const;
+
+function base64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+function resamplePcm16Buffer(
+  inputBuffer: ArrayBuffer,
+  fromRate: number,
+  toRate: number
+): ArrayBuffer {
+  if (fromRate === toRate || inputBuffer.byteLength < 4) {
+    return inputBuffer;
+  }
+  const input = new Int16Array(inputBuffer);
+  const ratio = toRate / fromRate;
+  const outputLength = Math.max(1, Math.round(input.length * ratio));
+  const output = new Int16Array(outputLength);
+  for (let i = 0; i < outputLength; i++) {
+    const srcPos = i / ratio;
+    const idx = Math.floor(srcPos);
+    const frac = srcPos - idx;
+    const s0 = input[Math.min(idx, input.length - 1)];
+    const s1 = input[Math.min(idx + 1, input.length - 1)];
+    output[i] = Math.round(s0 + (s1 - s0) * frac);
+  }
+  return output.buffer;
+}
+
+function detectWebGLSupport(): { supported: boolean; isSoftware: boolean } {
+  try {
+    const canvas = document.createElement("canvas");
+    const gl =
+      (canvas.getContext("webgl2") as WebGLRenderingContext | null) ||
+      (canvas.getContext("webgl") as WebGLRenderingContext | null);
+    if (!gl) return { supported: false, isSoftware: false };
+    const debugInfo = gl.getExtension("WEBGL_debug_renderer_info");
+    const rendererStr = debugInfo
+      ? String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) || "")
+      : "";
+    const isSoftware = /swiftshader|llvmpipe|software/i.test(rendererStr);
+    return { supported: true, isSoftware };
+  } catch {
+    return { supported: false, isSoftware: false };
+  }
+}
+
+function configureAudioAnalyzer(head: TalkingHead | null): void {
+  const analyzer = head?.audioAnalyzerNode;
+  if (!analyzer) return;
+  if (analyzer.fftSize !== 512) {
+    analyzer.fftSize = 512;
+  }
+  analyzer.smoothingTimeConstant = 0.15;
+}
+
+function bandEnergy(
+  freqData: Uint8Array<ArrayBuffer>,
+  sampleRate: number,
+  fftSize: number,
+  minHz: number,
+  maxHz: number
+): number {
+  const binHz = sampleRate / fftSize;
+  const start = Math.max(1, Math.floor(minHz / binHz));
+  const end = Math.min(freqData.length - 1, Math.ceil(maxHz / binHz));
+  if (end < start) return 0;
+  let sum = 0;
+  for (let i = start; i <= end; i++) {
+    sum += freqData[i];
+  }
+  return Math.min(1, sum / ((end - start + 1) * 165));
+}
+
+function setMorphRealtime(
+  head: TalkingHead,
+  key: string,
+  value: number
+): void {
+  const mt = head.mtAvatar?.[key];
+  if (mt && mt.fixed === null) {
+    mt.realtime = value;
+    mt.needsUpdate = true;
+  }
+}
+
+function shareUnderlyingMorphIndex(
+  a: TalkingHeadMorphTarget | undefined,
+  b: TalkingHeadMorphTarget | undefined
+): boolean {
+  if (!a || !b) return false;
+  const ma = (a as unknown as { ms?: number[][]; is?: number[] });
+  const mb = (b as unknown as { ms?: number[][]; is?: number[] });
+  if (!ma.ms || !mb.ms || !ma.is || !mb.is) return false;
+  for (let i = 0; i < ma.ms.length; i++) {
+    for (let j = 0; j < mb.ms.length; j++) {
+      if (ma.ms[i] === mb.ms[j] && ma.is[i] === mb.is[j]) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function applyCameraBustFraming(
+  head: TalkingHead,
+  framing: AvatarFraming,
+  cameraZoom: number,
+  cameraOffsetY: number,
+  instant: boolean
+): void {
+  const cameraDistance = -cameraZoom;
+  const cameraY = -cameraOffsetY;
+  head.opt.cameraDistance = cameraDistance;
+  head.opt.cameraY = cameraY;
+  head.setView(framing, { cameraDistance, cameraY });
+  if (instant && head.controls && head.camera && head.cameraEnd && head.controlsEnd) {
+    head.controls.target.copy(head.controlsEnd);
+    head.camera.position.copy(head.cameraEnd);
+    head.cameraClock = null;
+    head.controls.update();
+  }
+}
+
+function registerCompanionMoods(head: TalkingHead): void {
+  const neutralBase = head.animMoods["neutral"];
+  if (!neutralBase) return;
+  const cloneAnims = () =>
+    JSON.parse(JSON.stringify(neutralBase.anims)) as Array<
+      Record<string, unknown>
+    >;
+
+  const listeningMood: TalkingHeadMoodConfig = {
+    baseline: {
+      eyesLookDown: 0.04,
+      browInnerUp: 0.14,
+      browOuterUpLeft: 0.1,
+      browOuterUpRight: 0.1,
+      mouthSmile: 0.14,
+      headRotateZ: 0.045,
+      headRotateX: -0.025,
+    },
+    speech: { deltaRate: 0, deltaPitch: 0, deltaVolume: 0 },
+    anims: cloneAnims(),
+  };
+
+  const thinkingMood: TalkingHeadMoodConfig = {
+    baseline: {
+      eyesLookUp: 0.24,
+      eyeLookOutLeft: 0.2,
+      eyeLookInRight: 0.2,
+      browInnerUp: 0.28,
+      browDownLeft: 0.16,
+      mouthPressLeft: 0.18,
+      mouthPressRight: 0.18,
+      mouthPucker: 0.12,
+      headRotateZ: -0.075,
+      headRotateY: 0.08,
+      headRotateX: -0.06,
+    },
+    speech: { deltaRate: -0.05, deltaPitch: -0.05, deltaVolume: 0 },
+    anims: cloneAnims(),
+  };
+
+  const smileMood: TalkingHeadMoodConfig = {
+    baseline: {
+      eyesLookDown: 0.05,
+      mouthSmile: 0.56,
+      cheekSquintLeft: 0.34,
+      cheekSquintRight: 0.34,
+      eyeSquintLeft: 0.26,
+      eyeSquintRight: 0.26,
+      browOuterUpLeft: 0.14,
+      browOuterUpRight: 0.14,
+    },
+    speech: { deltaRate: 0, deltaPitch: 0.08, deltaVolume: 0 },
+    anims: cloneAnims(),
+  };
+
+  const surprisedMood: TalkingHeadMoodConfig = {
+    baseline: {
+      eyesLookDown: 0.0,
+      browInnerUp: 0.65,
+      browOuterUpLeft: 0.65,
+      browOuterUpRight: 0.65,
+      eyeWideLeft: 0.68,
+      eyeWideRight: 0.68,
+      jawOpen: 0.16,
+      mouthFunnel: 0.14,
+      headRotateX: -0.05,
+    },
+    speech: { deltaRate: 0.05, deltaPitch: 0.15, deltaVolume: 0 },
+    anims: cloneAnims(),
+  };
+
+  const teasingMood: TalkingHeadMoodConfig = {
+    baseline: {
+      eyesLookDown: 0.04,
+      mouthSmileLeft: 0.54,
+      mouthSmileRight: 0.18,
+      cheekSquintLeft: 0.36,
+      eyeSquintLeft: 0.38,
+      browOuterUpRight: 0.36,
+      browDownLeft: 0.14,
+      headRotateZ: 0.08,
+      headRotateY: -0.06,
+    },
+    speech: { deltaRate: 0.03, deltaPitch: 0.06, deltaVolume: 0 },
+    anims: cloneAnims(),
+  };
+
+  head.animMoods["neutral"] = {
+    ...neutralBase,
+    baseline: { eyesLookDown: 0.06, mouthSmile: 0.06 },
+  };
+  head.animMoods["listening"] = listeningMood;
+  head.animMoods["thinking"] = thinkingMood;
+  head.animMoods["smile"] = smileMood;
+  head.animMoods["surprised"] = surprisedMood;
+  head.animMoods["teasing"] = teasingMood;
+}
+
+export const TalkingHeadAvatar = forwardRef<
+  TalkingHeadHandle,
+  TalkingHeadAvatarProps
+>(function TalkingHeadAvatar(
+  {
+    name,
+    language,
+    modelId,
+    modelUrl,
+    modelBody,
+    modelBaseline,
+    deferLoad = false,
+    framing,
+    cameraZoom,
+    cameraOffsetY,
+    size,
+    state,
+    mood,
+    audioLevel,
+    isLiveConnected = false,
+    isConnecting = false,
+    onSpeechStateChange,
+    onAudioLevelChange,
+    onShapeKeysDetected,
+    onResetDefaultModel,
+  },
+  ref
+) {
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
+  const headRef = useRef<TalkingHead | null>(null);
+  const fillLightRef = useRef<THREE.DirectionalLight | null>(null);
+  const isAvatarReadyRef = useRef(false);
+  const loadTokenRef = useRef(0);
+
+  const framingRef = useRef(framing);
+  const cameraZoomRef = useRef(cameraZoom);
+  const cameraOffsetYRef = useRef(cameraOffsetY);
+  const moodRef = useRef(mood);
+  const languageRef = useRef(language);
+  const onSpeechStateChangeRef = useRef(onSpeechStateChange);
+  const onAudioLevelChangeRef = useRef(onAudioLevelChange);
+  const onShapeKeysDetectedRef = useRef(onShapeKeysDetected);
+
+  // Shape key inspection & diagnostic manual overrides
+  const latestInspectionRef = useRef<ShapeKeyInspectionResult | null>(null);
+  const manualShapeKeysRef = useRef<Record<string, number>>({});
+  const driveVisemeAaRef = useRef(false);
+  const driveVisemeERef = useRef(false);
+  const driveVisemeORef = useRef(false);
+
+  // Zero-latency WebAudio time-domain & spectral analyzer refs
+  const timeDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const freqDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const envelopeRef = useRef(0);
+  const lowBandSmoothRef = useRef(0);
+  const midBandSmoothRef = useRef(0);
+  const highBandSmoothRef = useRef(0);
+  const lastReportedSpeakingRef = useRef(false);
+  const lastReportedLevelRef = useRef(0);
+  const streamInitPromiseRef = useRef<Promise<boolean> | null>(null);
+  const realtimeMouthActiveRef = useRef(false);
+
+  const [isLoading, setIsLoading] = useState(true);
+  const [loadProgress, setLoadProgress] = useState<number | null>(null);
+  const [loadErrorCode, setLoadErrorCode] = useState<
+    | null
+    | "webglUnavailable"
+    | "webglInitError"
+    | "glbLoadError"
+    | "glbNoBlendshapes"
+    | "glbNoArmature"
+  >(null);
+  const [webglUnavailable, setWebglUnavailable] = useState(false);
+  const [contextLost, setContextLost] = useState(false);
+
+  useEffect(() => {
+    framingRef.current = framing;
+  }, [framing]);
+
+  useEffect(() => {
+    cameraZoomRef.current = cameraZoom;
+  }, [cameraZoom]);
+
+  useEffect(() => {
+    cameraOffsetYRef.current = cameraOffsetY;
+  }, [cameraOffsetY]);
+
+  useEffect(() => {
+    moodRef.current = mood;
+  }, [mood]);
+
+  useEffect(() => {
+    languageRef.current = language;
+    const head = headRef.current;
+    if (head) {
+      head.opt.lipsyncLang = language;
+    }
+  }, [language]);
+
+  useEffect(() => {
+    onSpeechStateChangeRef.current = onSpeechStateChange;
+  }, [onSpeechStateChange]);
+
+  useEffect(() => {
+    onAudioLevelChangeRef.current = onAudioLevelChange;
+  }, [onAudioLevelChange]);
+
+  useEffect(() => {
+    onShapeKeysDetectedRef.current = onShapeKeysDetected;
+  }, [onShapeKeysDetected]);
+
+  const attachStudioThreePointFill = useCallback((head: TalkingHead) => {
+    if (!head.scene) return;
+    if (fillLightRef.current && fillLightRef.current.parent === head.scene) {
+      return;
+    }
+    // Soft cool-neutral fill light opposite the warm key light
+    const fillLight = new THREE.DirectionalLight(0xd9e8ff, 7.5);
+    fillLight.position.set(-2.2, 1.45, 2.0);
+    fillLight.target.position.set(0, 1.35, 0);
+    head.scene.add(fillLight);
+    head.scene.add(fillLight.target);
+    fillLightRef.current = fillLight;
+  }, []);
+
+  const clearRealtimeMouth = useCallback((head: TalkingHead | null) => {
+    envelopeRef.current = 0;
+    lowBandSmoothRef.current = 0;
+    midBandSmoothRef.current = 0;
+    highBandSmoothRef.current = 0;
+    if (!head || !realtimeMouthActiveRef.current) return;
+    for (const k of MOUTH_MORPH_KEYS) {
+      const mt = head.mtAvatar?.[k];
+      if (mt && mt.realtime !== null) {
+        mt.realtime = null;
+        mt.needsUpdate = true;
+      }
+    }
+    realtimeMouthActiveRef.current = false;
+  }, []);
+
+  const ensurePlaybackWorklet = useCallback(async (head: TalkingHead) => {
+    if (head.workletLoaded) return;
+    await head.audioCtx.audioWorklet.addModule(playbackWorkletUrl);
+    head.workletLoaded = true;
+  }, []);
+
+  const ensureStreamingReady = useCallback(async (): Promise<boolean> => {
+    const head = headRef.current;
+    if (!head || !isAvatarReadyRef.current) return false;
+    if (head.isStreaming) {
+      if (head.audioCtx.state === "suspended") {
+        await head.audioCtx.resume().catch(() => undefined);
+      }
+      configureAudioAnalyzer(head);
+      return true;
+    }
+    if (streamInitPromiseRef.current) {
+      return streamInitPromiseRef.current;
+    }
+
+    const promise = (async () => {
+      try {
+        if (head.audioCtx.state === "suspended") {
+          await head.audioCtx.resume().catch(() => undefined);
+        }
+        await ensurePlaybackWorklet(head);
+        await head.streamStart(
+          {
+            sampleRate: head.audioCtx.sampleRate || 24000,
+            lipsyncLang: languageRef.current,
+            lipsyncType: "visemes",
+            waitForAudioChunks: true,
+            gain: 1,
+          },
+          () => {
+            configureAudioAnalyzer(head);
+            onSpeechStateChangeRef.current?.(true);
+          },
+          () => {
+            clearRealtimeMouth(head);
+            onSpeechStateChangeRef.current?.(false);
+            onAudioLevelChangeRef.current?.(0);
+          }
+        );
+        configureAudioAnalyzer(head);
+        return true;
+      } catch (err) {
+        console.error("TalkingHead streamStart failed:", err);
+        return false;
+      } finally {
+        streamInitPromiseRef.current = null;
+      }
+    })();
+
+    streamInitPromiseRef.current = promise;
+    return promise;
+  }, [clearRealtimeMouth, ensurePlaybackWorklet]);
+
+  const syncDiagnosticOverrides = useCallback((head: TalkingHead) => {
+    const inspection = latestInspectionRef.current;
+    const overrides = manualShapeKeysRef.current;
+
+    // Reset all previously fixed canonical keys first unless still overridden
+    if (inspection) {
+      for (const [canonical, boundRawKeys] of Object.entries(
+        inspection.canonicalBindings
+      )) {
+        let highestVal: number | null = null;
+        for (const rawName of boundRawKeys) {
+          if (Object.prototype.hasOwnProperty.call(overrides, rawName)) {
+            highestVal =
+              highestVal === null
+                ? overrides[rawName]
+                : Math.max(highestVal, overrides[rawName]);
+          }
+        }
+        if (head.mtAvatar[canonical]) {
+          head.setFixedValue(canonical, highestVal);
+        }
+      }
+    }
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      streamPcmBase64: async (base64: string) => {
+        const ready = await ensureStreamingReady();
+        const head = headRef.current;
+        if (!ready || !head || !head.isStreaming) return;
+
+        const rawBuf = base64ToArrayBuffer(base64);
+        if (rawBuf.byteLength === 0) return;
+        const targetRate = head.audioCtx.sampleRate || 24000;
+        const buf =
+          targetRate !== 24000
+            ? resamplePcm16Buffer(rawBuf, 24000, targetRate)
+            : rawBuf;
+        head.streamAudio({ audio: buf });
+      },
+
+      notifyStreamEnd: () => {
+        const head = headRef.current;
+        if (head && head.isStreaming) {
+          head.streamNotifyEnd();
+        }
+      },
+
+      speakWavBase64: async (wavBase64: string) => {
+        const head = headRef.current;
+        if (!head || !isAvatarReadyRef.current) {
+          throw new Error("3D avatar not ready");
+        }
+        if (head.isStreaming) {
+          head.streamStop();
+        }
+        head.stopSpeaking();
+
+        if (head.audioCtx.state === "suspended") {
+          await head.audioCtx.resume().catch(() => undefined);
+        }
+        configureAudioAnalyzer(head);
+
+        const wavBuffer = base64ToArrayBuffer(wavBase64);
+        const audioBuffer = await head.audioCtx.decodeAudioData(
+          wavBuffer.slice(0)
+        );
+
+        onSpeechStateChangeRef.current?.(true);
+        head.speakAudio(
+          { audio: audioBuffer },
+          { lipsyncLang: languageRef.current }
+        );
+      },
+
+      stopSpeaking: () => {
+        const head = headRef.current;
+        if (!head) return;
+
+        clearRealtimeMouth(head);
+        if (head.isStreaming) {
+          head.streamInterrupt();
+        }
+        head.stopSpeaking();
+        if (lastReportedSpeakingRef.current) {
+          lastReportedSpeakingRef.current = false;
+          onSpeechStateChangeRef.current?.(false);
+        }
+        if (lastReportedLevelRef.current > 0) {
+          lastReportedLevelRef.current = 0;
+          onAudioLevelChangeRef.current?.(0);
+        }
+      },
+
+      setMood: (nextMood: CompanionMood) => {
+        const head = headRef.current;
+        if (head && isAvatarReadyRef.current && head.animMoods[nextMood]) {
+          try {
+            head.setMood(nextMood);
+          } catch {
+            // Ignore unknown mood before full mount
+          }
+        }
+      },
+
+      setView: (nextFraming: AvatarFraming) => {
+        const head = headRef.current;
+        if (head && isAvatarReadyRef.current) {
+          applyCameraBustFraming(
+            head,
+            nextFraming,
+            cameraZoomRef.current,
+            cameraOffsetYRef.current,
+            false
+          );
+        }
+      },
+
+      setShapeKeyOverride: (key: string, value: number | null) => {
+        const head = headRef.current;
+        if (value === null) {
+          delete manualShapeKeysRef.current[key];
+        } else {
+          manualShapeKeysRef.current[key] = value;
+        }
+        if (!head || !isAvatarReadyRef.current) return;
+        head.setFixedValue(key, value);
+        syncDiagnosticOverrides(head);
+      },
+
+      clearShapeKeyOverrides: () => {
+        const keys = Object.keys(manualShapeKeysRef.current);
+        manualShapeKeysRef.current = {};
+        const head = headRef.current;
+        if (!head || !isAvatarReadyRef.current) return;
+        for (const k of keys) {
+          head.setFixedValue(k, null);
+        }
+        syncDiagnosticOverrides(head);
+      },
+    }),
+    [clearRealtimeMouth, ensureStreamingReady, syncDiagnosticOverrides]
+  );
+
+  // Initialize TalkingHead engine once inside an isolated DOM container
+  useEffect(() => {
+    const container = stageContainerRef.current;
+    if (!container) return;
+
+    const webglCheck = detectWebGLSupport();
+    if (!webglCheck.supported) {
+      setWebglUnavailable(true);
+      setIsLoading(false);
+      setLoadErrorCode("webglUnavailable");
+      return;
+    }
+
+    let createdAudioCtx: AudioContext | null = null;
+    try {
+      createdAudioCtx = new AudioContext({ sampleRate: 24000 });
+    } catch {
+      createdAudioCtx = new AudioContext();
+    }
+
+    const dpr = window.devicePixelRatio || 1;
+    const targetRatio = webglCheck.isSoftware ? 1 : Math.min(2, dpr);
+    const modelPixelRatio = targetRatio / dpr;
+
+    let head: TalkingHead;
+    try {
+      head = new TalkingHead(container, {
+        lipsyncLang: languageRef.current,
+        lipsyncModules: [],
+        pcmSampleRate: 24000,
+        audioCtx: createdAudioCtx,
+        modelPixelRatio,
+        modelFPS: 30,
+        modelMovementFactor: 0.85,
+        cameraView: framingRef.current,
+        cameraDistance: -cameraZoomRef.current,
+        cameraY: -cameraOffsetYRef.current,
+        cameraRotateEnable: true,
+        cameraPanEnable: false,
+        cameraZoomEnable: false,
+        // 3-Point Studio Lighting (Ambient + Warm Key + Hair/Shoulder Contour Rim)
+        lightAmbientColor: 0xfff8f2,
+        lightAmbientIntensity: 1.5,
+        lightDirectColor: 0xffe6cf,
+        lightDirectIntensity: 20,
+        lightDirectPhi: 0.92,
+        lightDirectTheta: 0.62,
+        lightSpotColor: 0xc2d8ff,
+        lightSpotIntensity: 24,
+        lightSpotPhi: 1.05,
+        lightSpotTheta: 3.55,
+        lightSpotDispersion: 1.3,
+        avatarMood: "neutral",
+        avatarIdleEyeContact: 0.45,
+        avatarIdleHeadMove: 0.45,
+        avatarSpeakingEyeContact: 0.8,
+        avatarSpeakingHeadMove: 0.55,
+        update: (dt: number) => {
+          const activeHead = headRef.current;
+          if (!activeHead) return;
+
+          const speakingNow = Boolean(activeHead.isSpeaking);
+          if (speakingNow !== lastReportedSpeakingRef.current) {
+            lastReportedSpeakingRef.current = speakingNow;
+            onSpeechStateChangeRef.current?.(speakingNow);
+          }
+
+          const safeDt = Math.max(1, Math.min(80, dt || 16));
+          let normalizedLevel = 0;
+
+          if (speakingNow && activeHead.audioAnalyzerNode) {
+            const analyzer = activeHead.audioAnalyzerNode;
+            configureAudioAnalyzer(activeHead);
+
+            const fftSize = analyzer.fftSize;
+            const binCount = analyzer.frequencyBinCount;
+
+            if (!timeDataRef.current || timeDataRef.current.length !== fftSize) {
+              timeDataRef.current = new Uint8Array(new ArrayBuffer(fftSize));
+            }
+            if (!freqDataRef.current || freqDataRef.current.length !== binCount) {
+              freqDataRef.current = new Uint8Array(new ArrayBuffer(binCount));
+            }
+
+            // 1. Instantaneous time-domain RMS amplitude
+            analyzer.getByteTimeDomainData(timeDataRef.current);
+            let sumSq = 0;
+            for (let i = 0; i < fftSize; i++) {
+              const s = (timeDataRef.current[i] - 128) / 128;
+              sumSq += s * s;
+            }
+            const rms = Math.sqrt(sumSq / fftSize);
+            const gatedRms = rms > 0.012 ? rms : 0;
+
+            const attack = 1 - Math.exp(-safeDt / 14);
+            const release = 1 - Math.exp(-safeDt / 45);
+            const prevEnv = envelopeRef.current;
+            const nextEnv =
+              gatedRms > prevEnv
+                ? prevEnv + (gatedRms - prevEnv) * attack
+                : prevEnv + (gatedRms - prevEnv) * release;
+            envelopeRef.current = nextEnv;
+
+            normalizedLevel = Math.min(1, nextEnv * 4.5);
+
+            // 2. Spectral formant shaping (low/mid/high energy)
+            analyzer.getByteFrequencyData(freqDataRef.current);
+            const sr = activeHead.audioCtx?.sampleRate || 24000;
+            const rawLow = bandEnergy(freqDataRef.current, sr, fftSize, 120, 900);
+            const rawMid = bandEnergy(freqDataRef.current, sr, fftSize, 900, 2400);
+            const rawHigh = bandEnergy(freqDataRef.current, sr, fftSize, 2400, 6000);
+
+            const bandAlpha = 1 - Math.exp(-safeDt / 24);
+            lowBandSmoothRef.current +=
+              (rawLow - lowBandSmoothRef.current) * bandAlpha;
+            midBandSmoothRef.current +=
+              (rawMid - midBandSmoothRef.current) * bandAlpha;
+            highBandSmoothRef.current +=
+              (rawHigh - highBandSmoothRef.current) * bandAlpha;
+
+            const amp = Math.min(1, normalizedLevel * 1.15);
+
+            if (amp > 0.018) {
+              const low = lowBandSmoothRef.current;
+              const mid = midBandSmoothRef.current;
+              const high = highBandSmoothRef.current;
+
+              const jawAmt = Math.min(0.72, amp * (0.48 + low * 0.34));
+              const mouthOpenAmt = Math.min(0.55, amp * (0.34 + low * 0.25));
+              const roundingBias = Math.max(0, mid - high * 0.55);
+              const funnelAmt = Math.min(0.32, amp * (0.14 + roundingBias * 0.36));
+              const puckerAmt = Math.min(0.22, amp * roundingBias * 0.28);
+              const stretchAmt = Math.min(0.24, amp * (high * 0.36));
+              const upperLipAmt = Math.min(0.12, amp * (high * 0.18));
+
+              setMorphRealtime(activeHead, "jawOpen", jawAmt);
+              setMorphRealtime(activeHead, "mouthOpen", mouthOpenAmt);
+              setMorphRealtime(activeHead, "mouthFunnel", funnelAmt);
+              setMorphRealtime(activeHead, "mouthPucker", puckerAmt);
+              setMorphRealtime(activeHead, "mouthStretchLeft", stretchAmt);
+              setMorphRealtime(activeHead, "mouthStretchRight", stretchAmt);
+              setMorphRealtime(activeHead, "mouthUpperUpLeft", upperLipAmt);
+              setMorphRealtime(activeHead, "mouthUpperUpRight", upperLipAmt);
+
+              if (driveVisemeAaRef.current) {
+                setMorphRealtime(activeHead, "viseme_aa", Math.min(0.75, amp * (0.35 + low * 0.5)));
+              }
+              if (driveVisemeERef.current) {
+                setMorphRealtime(activeHead, "viseme_E", Math.min(0.6, amp * high * 0.65));
+              }
+              if (driveVisemeORef.current) {
+                setMorphRealtime(activeHead, "viseme_O", Math.min(0.65, amp * roundingBias * 0.7));
+              }
+
+              realtimeMouthActiveRef.current = true;
+            } else if (realtimeMouthActiveRef.current) {
+              clearRealtimeMouth(activeHead);
+            }
+          } else if (realtimeMouthActiveRef.current || envelopeRef.current > 0) {
+            clearRealtimeMouth(activeHead);
+          }
+
+          if (
+            Math.abs(normalizedLevel - lastReportedLevelRef.current) > 0.02 ||
+            (normalizedLevel === 0 && lastReportedLevelRef.current !== 0)
+          ) {
+            lastReportedLevelRef.current = normalizedLevel;
+            onAudioLevelChangeRef.current?.(normalizedLevel);
+          }
+        },
+      });
+    } catch {
+      setWebglUnavailable(true);
+      setIsLoading(false);
+      setLoadErrorCode("webglInitError");
+      if (createdAudioCtx.state !== "closed") {
+        void createdAudioCtx.close();
+      }
+      return;
+    }
+
+    head.lipsync["fr"] = new LipsyncFr();
+    head.lipsync["en"] = new LipsyncEn();
+    registerCompanionMoods(head);
+    configureAudioAnalyzer(head);
+
+    const canvas = head.renderer?.domElement;
+    if (canvas) {
+      canvas.style.background = "transparent";
+      canvas.style.outline = "none";
+    }
+
+    const handleContextLost = (event: Event) => {
+      event.preventDefault();
+      setContextLost(true);
+    };
+    const handleContextRestored = () => {
+      setContextLost(false);
+      head.start();
+    };
+
+    canvas?.addEventListener("webglcontextlost", handleContextLost);
+    canvas?.addEventListener("webglcontextrestored", handleContextRestored);
+
+    headRef.current = head;
+
+    return () => {
+      loadTokenRef.current += 1;
+      isAvatarReadyRef.current = false;
+      fillLightRef.current = null;
+      canvas?.removeEventListener("webglcontextlost", handleContextLost);
+      canvas?.removeEventListener(
+        "webglcontextrestored",
+        handleContextRestored
+      );
+      try {
+        head.streamStop();
+        head.stopSpeaking();
+        head.stop();
+        head.controls?.dispose?.();
+        if (head.scene) {
+          head.clearThree(head.scene);
+        }
+        head.renderer?.dispose();
+        if (canvas && canvas.parentNode === container) {
+          container.removeChild(canvas);
+        }
+      } catch {
+        // Ignore teardown errors
+      }
+      if (createdAudioCtx && createdAudioCtx.state !== "closed") {
+        void createdAudioCtx.close().catch(() => undefined);
+      }
+      headRef.current = null;
+    };
+  }, [clearRealtimeMouth]);
+
+  const modelBaselineKey = modelBaseline ? JSON.stringify(modelBaseline) : "";
+
+  // Load or hot-swap the .glb 3D model whenever the selected avatar changes
+  useEffect(() => {
+    const head = headRef.current;
+    if (!head || webglUnavailable || deferLoad) return;
+
+    const token = ++loadTokenRef.current;
+    isAvatarReadyRef.current = false;
+    manualShapeKeysRef.current = {};
+    latestInspectionRef.current = null;
+    fillLightRef.current = null;
+    setIsLoading(true);
+    setLoadProgress(0);
+    setLoadErrorCode(null);
+
+    const targetUrl = modelUrl?.trim() || DEFAULT_GLB_MODEL_URL;
+
+    // Release any fixed overrides without emptying mtAvatar while the previous avatar animates during download
+    for (const key of Object.keys(head.mtAvatar || {})) {
+      head.setFixedValue(key, null);
+    }
+
+    const avatarConfig: TalkingHeadAvatarConfig = {
+      url: targetUrl,
+      body: modelBody ?? "F",
+      lipsyncLang: languageRef.current,
+      avatarMood: moodRef.current,
+      avatarIdleEyeContact: 0.48,
+      avatarIdleHeadMove: 0.45,
+      avatarSpeakingEyeContact: 0.82,
+      avatarSpeakingHeadMove: 0.55,
+      ...(modelBaseline ? { baseline: { ...modelBaseline } } : {}),
+    };
+
+    void (async () => {
+      try {
+        await head.showAvatar(
+          avatarConfig,
+          (event) => {
+            if (loadTokenRef.current !== token) return;
+            if (event && event.lengthComputable && event.total > 0) {
+              const pct = Math.min(
+                99,
+                Math.round((event.loaded / event.total) * 100)
+              );
+              setLoadProgress(pct);
+            } else {
+              setLoadProgress(null);
+            }
+          },
+          (gltfUnknown) => {
+            if (loadTokenRef.current !== token) return;
+            // Reset previous model's morph values in-place before TalkingHead copies them into mtTemp
+            for (const mt of Object.values(head.mtAvatar || {})) {
+              if (!mt) continue;
+              mt.fixed = null;
+              mt.system = null;
+              mt.systemd = null;
+              mt.realtime = null;
+              mt.base = null;
+              mt.v = 0;
+              mt.value = mt.baseline ?? 0;
+              mt.applied = mt.baseline ?? 0;
+              mt.needsUpdate = true;
+            }
+            const gltf = gltfUnknown as { scene?: THREE.Object3D };
+            if (gltf?.scene) {
+              // Ensure half-body / bust-only GLBs load cleanly & capture raw shape keys
+              ensureTalkingHeadBoneCompatibility(gltf.scene);
+              latestInspectionRef.current = inspectAndMapGltfShapeKeys(gltf.scene);
+            }
+          }
+        );
+
+        if (loadTokenRef.current !== token) return;
+        isAvatarReadyRef.current = true;
+
+        if (latestInspectionRef.current) {
+          applyCompatibilityAliasesToTalkingHead(
+            head,
+            latestInspectionRef.current
+          );
+          onShapeKeysDetectedRef.current?.(latestInspectionRef.current);
+        } else {
+          onShapeKeysDetectedRef.current?.(null);
+        }
+
+        // Prevent double-driving if visemes share the exact same morph index as jawOpen/mouthOpen
+        const jawMt = head.mtAvatar["jawOpen"];
+        const mouthMt = head.mtAvatar["mouthOpen"];
+        const aaMt = head.mtAvatar["viseme_aa"];
+        const eMt = head.mtAvatar["viseme_E"];
+        const oMt = head.mtAvatar["viseme_O"];
+
+        driveVisemeAaRef.current = Boolean(
+          aaMt &&
+            !shareUnderlyingMorphIndex(aaMt, jawMt) &&
+            !shareUnderlyingMorphIndex(aaMt, mouthMt)
+        );
+        driveVisemeERef.current = Boolean(
+          eMt &&
+            !shareUnderlyingMorphIndex(eMt, jawMt) &&
+            !shareUnderlyingMorphIndex(eMt, mouthMt)
+        );
+        driveVisemeORef.current = Boolean(
+          oMt &&
+            !shareUnderlyingMorphIndex(oMt, jawMt) &&
+            !shareUnderlyingMorphIndex(oMt, mouthMt) &&
+            !shareUnderlyingMorphIndex(oMt, head.mtAvatar["mouthFunnel"])
+        );
+
+        attachStudioThreePointFill(head);
+        configureAudioAnalyzer(head);
+        applyCameraBustFraming(
+          head,
+          framingRef.current,
+          cameraZoomRef.current,
+          cameraOffsetYRef.current,
+          true
+        );
+
+        if (head.animMoods[moodRef.current]) {
+          head.setMood(moodRef.current);
+        }
+        setLoadProgress(100);
+        setIsLoading(false);
+      } catch (err) {
+        if (loadTokenRef.current !== token) return;
+        onShapeKeysDetectedRef.current?.(null);
+        const rawMsg = err instanceof Error ? err.message : "";
+        if (rawMsg.includes("Blend shapes not found")) {
+          setLoadErrorCode("glbNoBlendshapes");
+        } else if (rawMsg.includes("Avatar object")) {
+          setLoadErrorCode("glbNoArmature");
+        } else {
+          setLoadErrorCode("glbLoadError");
+        }
+        setIsLoading(false);
+      }
+    })();
+  }, [
+    attachStudioThreePointFill,
+    deferLoad,
+    modelBaseline,
+    modelBaselineKey,
+    modelBody,
+    modelId,
+    modelUrl,
+    webglUnavailable,
+  ]);
+
+  // Smooth framing preset transitions ("head" / "upper")
+  useEffect(() => {
+    const head = headRef.current;
+    if (head && isAvatarReadyRef.current) {
+      applyCameraBustFraming(
+        head,
+        framing,
+        cameraZoomRef.current,
+        cameraOffsetYRef.current,
+        false
+      );
+    }
+  }, [framing]);
+
+  // Live zero-lag zoom and vertical offset updates from sliders
+  useEffect(() => {
+    const head = headRef.current;
+    if (head && isAvatarReadyRef.current) {
+      applyCameraBustFraming(
+        head,
+        framingRef.current,
+        cameraZoom,
+        cameraOffsetY,
+        true
+      );
+    }
+  }, [cameraZoom, cameraOffsetY]);
+
+  // Apply mood updates live
+  useEffect(() => {
+    const head = headRef.current;
+    if (head && isAvatarReadyRef.current && head.animMoods[mood]) {
+      try {
+        head.setMood(mood);
+      } catch {
+        // Ignore if mood transition coincides with reload
+      }
+    }
+  }, [mood]);
+
+  const copy = UI_COPY[language];
+  const activeMoodLabel =
+    MOOD_LABELS[language][mood]?.label ?? MOOD_LABELS[language].neutral.label;
+
+  const displayLabel = isConnecting
+    ? copy.connecting
+    : state === "idle" && !isLiveConnected
+      ? `${name} · ${copy.ready} (${activeMoodLabel})`
+      : `${name} · ${STATE_LABELS[language][state]}`;
+
+  const loadErrorMessage = loadErrorCode ? copy[loadErrorCode] : null;
+  const showFallbackPortrait = webglUnavailable || Boolean(loadErrorMessage);
+  const isCustomModelFailed =
+    Boolean(loadErrorMessage) && modelUrl !== DEFAULT_GLB_MODEL_URL;
+
+  const fallbackPulseScale =
+    state === "speaking"
+      ? 1 + Math.min(0.035, audioLevel * 0.05)
+      : state === "listening"
+        ? 1 + Math.min(0.015, audioLevel * 0.02)
+        : 1;
+
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const hasElectronIpcDrag =
+    typeof window !== "undefined" &&
+    Boolean(window.electronAPI?.moveWindow || window.electronAPI?.setWindowPosition);
+
+  const handleCaptionMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      const api = window.electronAPI;
+      if (!api?.moveWindow && !api?.setWindowPosition) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      api.setIgnoreMouseEvents?.(false);
+
+      dragCleanupRef.current?.();
+
+      const startScreenX = e.screenX;
+      const startScreenY = e.screenY;
+      const winStartX = window.screenX;
+      const winStartY = window.screenY;
+      let lastScreenX = startScreenX;
+      let lastScreenY = startScreenY;
+      let pendingDx = 0;
+      let pendingDy = 0;
+      let rafId = 0;
+
+      const flushMove = () => {
+        rafId = 0;
+        if (pendingDx === 0 && pendingDy === 0) return;
+        const dx = pendingDx;
+        const dy = pendingDy;
+        pendingDx = 0;
+        pendingDy = 0;
+        if (api.moveWindow) {
+          api.moveWindow(dx, dy);
+        } else if (api.setWindowPosition) {
+          api.setWindowPosition(
+            Math.round(winStartX + (lastScreenX - startScreenX)),
+            Math.round(winStartY + (lastScreenY - startScreenY))
+          );
+        }
+      };
+
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        const dx = moveEvent.screenX - lastScreenX;
+        const dy = moveEvent.screenY - lastScreenY;
+        if (dx === 0 && dy === 0) return;
+        lastScreenX = moveEvent.screenX;
+        lastScreenY = moveEvent.screenY;
+        pendingDx += dx;
+        pendingDy += dy;
+        if (!rafId) {
+          rafId = window.requestAnimationFrame(flushMove);
+        }
+      };
+
+      const cleanup = () => {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          flushMove();
+        }
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", cleanup);
+        window.removeEventListener("blur", cleanup);
+        dragCleanupRef.current = null;
+      };
+
+      dragCleanupRef.current = cleanup;
+      window.addEventListener("mousemove", onMouseMove);
+      window.addEventListener("mouseup", cleanup);
+      window.addEventListener("blur", cleanup);
+    },
+    []
+  );
+
+  return (
+    <div className="relative flex flex-col items-center justify-center select-none">
+      {/* Subtle studio ambient glow (no backdrop blur over WebGL canvas) */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-6 rounded-full transition-opacity duration-500"
+        style={{
+          opacity:
+            state === "speaking"
+              ? 0.34 + audioLevel * 0.32
+              : state === "listening"
+                ? 0.24 + audioLevel * 0.22
+                : state === "thinking"
+                  ? 0.22
+                  : 0.1,
+          background:
+            state === "listening"
+              ? "radial-gradient(circle, rgba(125,179,255,0.22) 0%, transparent 68%)"
+              : "radial-gradient(circle, rgba(226,184,135,0.22) 0%, transparent 68%)",
+        }}
+      />
+
+      {/* 3D WebGL Stage Container */}
+      <div
+        className={`app-no-drag relative ${SIZE_CLASSES[size]} flex items-center justify-center`}
+      >
+        <div
+          ref={stageContainerRef}
+          aria-label={`${name} 3D`}
+          className={`app-no-drag h-full w-full cursor-grab active:cursor-grabbing transition-opacity duration-300 ${
+            showFallbackPortrait ? "opacity-0 pointer-events-none" : "opacity-100"
+          }`}
+        />
+
+        {/* Loading Progress Overlay while downloading/parsing .glb */}
+        {isLoading && !showFallbackPortrait && (
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/10 bg-zinc-950/75 text-[#E2B887] shadow-lg">
+              <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+            </div>
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium text-zinc-200">
+                {copy.loading3d}
+              </p>
+              <div className="mx-auto h-1 w-36 overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full rounded-full bg-[#E2B887] transition-all duration-200"
+                  style={{
+                    width:
+                      loadProgress !== null ? `${Math.max(8, loadProgress)}%` : "45%",
+                  }}
+                />
+              </div>
+              {loadProgress !== null && (
+                <p className="font-[var(--font-mono)] text-[11px] tabular-nums text-zinc-400">
+                  {loadProgress}%
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* WebGL Context Lost Overlay */}
+        {contextLost && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-center">
+            <AlertTriangle
+              className="h-6 w-6 text-amber-300"
+              aria-hidden="true"
+            />
+            <p className="max-w-[220px] text-xs text-zinc-300">
+              {copy.webglLost}
+            </p>
+          </div>
+        )}
+
+        {/* Graceful 2D Studio Portrait Fallback on WebGL/GLB failure */}
+        {showFallbackPortrait && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3">
+            <div
+              className="relative h-52 w-44 sm:h-64 sm:w-52 overflow-hidden rounded-[26px] border border-white/10 bg-black shadow-2xl transition-transform duration-100"
+              style={{ transform: `scale(${fallbackPulseScale.toFixed(4)})` }}
+            >
+              <img
+                src={FALLBACK_PORTRAIT_URL}
+                alt={name}
+                className="h-full w-full object-cover object-top"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-1/3 bg-gradient-to-t from-black/80 via-black/30 to-transparent"
+              />
+            </div>
+
+            {loadErrorMessage && (
+              <div className="app-no-drag flex max-w-xs flex-col items-center gap-2 rounded-xl border border-amber-400/25 bg-zinc-950/90 px-3.5 py-2.5 text-center text-xs text-amber-100 shadow-xl">
+                <span>{loadErrorMessage}</span>
+                {isCustomModelFailed && onResetDefaultModel && (
+                  <button
+                    type="button"
+                    onClick={onResetDefaultModel}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#E2B887] px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:opacity-90"
+                  >
+                    <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                    <span>{copy.resetDefaultModel}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Quiet unboxed status caption (serves as reliable JS IPC window drag handle) */}
+      <div
+        onMouseDown={handleCaptionMouseDown}
+        title={copy.dragWindowTitle}
+        className={`${
+          hasElectronIpcDrag ? "app-no-drag" : "app-drag-region"
+        } mt-0.5 flex cursor-grab items-center gap-2 rounded-lg px-3 py-0.5 text-[11px] sm:text-xs tracking-wide text-zinc-400 transition-colors hover:text-zinc-200 active:cursor-grabbing`}
+      >
+        <span>{displayLabel}</span>
+      </div>
+    </div>
+  );
+});
