@@ -33,3 +33,5 @@
 - **Fonds adaptatifs :** *Transparent* (idéal pour incrustation sur le bureau), *Noir pur*, *Obsidienne* ou *Fond vert (Chroma Key)* pour le streaming.
 - **Cadrage précis :** réglage de la taille d'affichage, cadrage (*Visage* ou *Buste*), zoom et décalage vertical, plus verrouillage optionnel de la barre de contrôle.
 - **Ergonomie desktop :** sous-titres temps réel masquables, gestion intelligente du click-through sur zones transparentes (Electron) et déplacement de la fenêtre par simple glisser-déposer sur le libellé sous l'avatar.
+---
+© 2026 — Tous droits réservés. Code publié à des fins de démonstration uniquement.
