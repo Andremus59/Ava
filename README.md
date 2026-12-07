@@ -1,3 +1,4 @@
+🌐 **Français** | [English](./README.en.md)
 ### Qu'est-ce qu'Ava ?
 **Ava** (nom du compagnon personnalisable, *Clara* par défaut) est un **compagnon IA de bureau incarné en 3D**. Conçue pour fonctionner aussi bien dans un navigateur moderne qu'en **fenêtre overlay transparente sur le bureau** (Electron sous Windows), l'application associe un avatar 3D expressif synchronisé en temps réel avec l'intelligence multimodale de Gemini.
 
