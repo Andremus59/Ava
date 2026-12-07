@@ -32,3 +32,5 @@
 - **Selectable Backdrops:** *Transparent* (for desktop overlay), *Pitch Black*, *Obsidian*, or *Chroma Key Green* for streaming/recording.
 - **Framing Controls:** switch between *Head* and *Upper Body*, fine-tune zoom and vertical offset, choose compact/medium/large viewport sizes, and pin or auto-hide controls.
 - **Desktop Integration:** toggleable live subtitles, smart hover click-through handling for transparent Electron overlays, and window dragging directly from the status caption below the avatar.
+---
+© 2026 — All rights reserved. Code published for demonstration purposes only.
