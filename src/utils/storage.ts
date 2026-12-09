@@ -3,6 +3,8 @@ import type {
   CompanionLanguage,
   CompanionMemoryData,
   CompanionSettings,
+  ElectronPersistentStore,
+  TranscriptEntry,
 } from "../types/companion";
 
 // Fallback 2D studio portrait in case WebGL or 3D GLB loading fails
@@ -47,6 +49,33 @@ export const DEFAULT_CUSTOM_INSTRUCTIONS_EN =
 const SETTINGS_STORAGE_KEY = "aura_companion_settings_v2";
 const LEGACY_SETTINGS_STORAGE_KEY = "aura_companion_settings_v1";
 const MEMORY_STORAGE_KEY = "aura_companion_memory_v1";
+const TRANSCRIPTS_STORAGE_KEY = "aura_companion_transcripts_v1";
+const LAST_EXTRACTED_MSG_KEY = "aura_last_extracted_msg_id_v1";
+const MAX_PERSISTED_TRANSCRIPTS = 40;
+const MAX_PERSISTED_FACTS = 60;
+const MAX_PERSISTED_SESSIONS = 30;
+
+function readElectronStoreSync(): ElectronPersistentStore | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const data = window.electronAPI?.loadPersistentStateSync?.();
+    return data && typeof data === "object" ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveToElectronDisk(patch: ElectronPersistentStore): void {
+  try {
+    if (typeof window === "undefined") return;
+    window.electronAPI?.savePersistentState?.({
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch {
+    // Ignore Electron IPC errors in standard browsers
+  }
+}
 
 const IDB_NAME = "aura_companion_3d_db";
 const IDB_VERSION = 1;
@@ -291,13 +320,28 @@ Reste fidèle à ton prénom (${settings.name}) et réponds toujours en françai
 
 export function loadSettings(): CompanionSettings {
   try {
-    const raw =
+    const electronStore = readElectronStoreSync();
+    const rawLocal =
       localStorage.getItem(SETTINGS_STORAGE_KEY) ||
       localStorage.getItem(LEGACY_SETTINGS_STORAGE_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<CompanionSettings> & {
-      display?: Partial<CompanionSettings["display"]>;
-    };
+    const parsedLocal = rawLocal
+      ? (JSON.parse(rawLocal) as Partial<CompanionSettings> & {
+          display?: Partial<CompanionSettings["display"]>;
+        })
+      : null;
+
+    const parsedElectron =
+      electronStore?.settings &&
+      typeof electronStore.settings === "object" &&
+      Object.keys(electronStore.settings).length > 0
+        ? (electronStore.settings as Partial<CompanionSettings> & {
+            display?: Partial<CompanionSettings["display"]>;
+          })
+        : null;
+
+    const parsed = parsedElectron || parsedLocal;
+    if (!parsed) return DEFAULT_SETTINGS;
+
     const resolvedLang: CompanionLanguage =
       parsed.language === "en" ? "en" : "fr";
     const legacyVoices = new Set([
@@ -328,7 +372,7 @@ export function loadSettings(): CompanionSettings {
         ? parsed.activeModelId
         : DEFAULT_SETTINGS.activeModelId;
 
-    return {
+    const hydrated: CompanionSettings = {
       ...DEFAULT_SETTINGS,
       name: parsed.name ?? DEFAULT_SETTINGS.name,
       language: resolvedLang,
@@ -345,6 +389,12 @@ export function loadSettings(): CompanionSettings {
         ...(parsed.display ?? {}),
       },
     };
+
+    // Migrate pre-existing localStorage settings to Electron disk file if disk lacked them
+    if (!parsedElectron && parsedLocal) {
+      saveToElectronDisk({ settings: hydrated });
+    }
+    return hydrated;
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -356,17 +406,49 @@ export function saveSettings(settings: CompanionSettings): void {
   } catch {
     // Ignore storage quota errors
   }
+  saveToElectronDisk({ settings });
+}
+
+function normalizeMemoryData(
+  raw: Partial<CompanionMemoryData> | null | undefined
+): CompanionMemoryData {
+  if (!raw || typeof raw !== "object") return DEFAULT_MEMORY;
+  const facts = Array.isArray(raw.facts)
+    ? raw.facts.filter(
+        (f): f is CompanionMemoryData["facts"][number] =>
+          Boolean(f && typeof f.text === "string" && f.text.trim())
+      )
+    : [];
+  const sessions = Array.isArray(raw.sessions)
+    ? raw.sessions.filter(
+        (s): s is CompanionMemoryData["sessions"][number] =>
+          Boolean(s && typeof s.summary === "string" && s.summary.trim())
+      )
+    : [];
+  return { facts, sessions };
 }
 
 export function loadMemory(): CompanionMemoryData {
   try {
-    const raw = localStorage.getItem(MEMORY_STORAGE_KEY);
-    if (!raw) return DEFAULT_MEMORY;
-    const parsed = JSON.parse(raw) as Partial<CompanionMemoryData>;
-    return {
-      facts: Array.isArray(parsed.facts) ? parsed.facts : [],
-      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-    };
+    const electronMemory = normalizeMemoryData(readElectronStoreSync()?.memory);
+    const rawLocal = localStorage.getItem(MEMORY_STORAGE_KEY);
+    const localMemory = rawLocal
+      ? normalizeMemoryData(JSON.parse(rawLocal) as Partial<CompanionMemoryData>)
+      : DEFAULT_MEMORY;
+
+    const electronHasData =
+      electronMemory.facts.length > 0 || electronMemory.sessions.length > 0;
+    const localHasData =
+      localMemory.facts.length > 0 || localMemory.sessions.length > 0;
+
+    if (electronHasData) {
+      return electronMemory;
+    }
+    if (localHasData) {
+      saveToElectronDisk({ memory: localMemory });
+      return localMemory;
+    }
+    return DEFAULT_MEMORY;
   } catch {
     return DEFAULT_MEMORY;
   }
@@ -378,6 +460,190 @@ export function saveMemory(memory: CompanionMemoryData): void {
   } catch {
     // Ignore storage errors
   }
+  saveToElectronDisk({ memory });
+}
+
+function normalizeTranscriptList(raw: unknown): TranscriptEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (item): item is TranscriptEntry =>
+        Boolean(
+          item &&
+            typeof item === "object" &&
+            (item.role === "user" || item.role === "companion") &&
+            typeof item.text === "string" &&
+            item.text.trim().length > 0
+        )
+    )
+    .slice(-MAX_PERSISTED_TRANSCRIPTS);
+}
+
+export function loadTranscripts(): TranscriptEntry[] {
+  try {
+    const electronTranscripts = normalizeTranscriptList(
+      readElectronStoreSync()?.transcripts
+    );
+    const rawLocal = localStorage.getItem(TRANSCRIPTS_STORAGE_KEY);
+    const localTranscripts = rawLocal
+      ? normalizeTranscriptList(JSON.parse(rawLocal))
+      : [];
+
+    if (electronTranscripts.length >= localTranscripts.length) {
+      return electronTranscripts;
+    }
+    saveToElectronDisk({ transcripts: localTranscripts });
+    return localTranscripts;
+  } catch {
+    return [];
+  }
+}
+
+export function saveTranscripts(entries: TranscriptEntry[]): void {
+  const capped = normalizeTranscriptList(entries);
+  try {
+    localStorage.setItem(TRANSCRIPTS_STORAGE_KEY, JSON.stringify(capped));
+  } catch {
+    // Ignore storage quota errors
+  }
+  saveToElectronDisk({ transcripts: capped });
+}
+
+export function flushPersistentStateSync(state: {
+  settings: CompanionSettings;
+  memory: CompanionMemoryData;
+  transcripts: TranscriptEntry[];
+}): void {
+  const cappedTranscripts = normalizeTranscriptList(state.transcripts);
+  try {
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(state.settings));
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(state.memory));
+    localStorage.setItem(
+      TRANSCRIPTS_STORAGE_KEY,
+      JSON.stringify(cappedTranscripts)
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+  try {
+    if (typeof window !== "undefined") {
+      window.electronAPI?.savePersistentStateSync?.({
+        settings: state.settings,
+        memory: state.memory,
+        transcripts: cappedTranscripts,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  } catch {
+    // Ignore IPC errors
+  }
+}
+
+export function getLastExtractedMessageId(): string | null {
+  try {
+    return localStorage.getItem(LAST_EXTRACTED_MSG_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function markLastExtractedMessageId(id: string | null): void {
+  try {
+    if (id) {
+      localStorage.setItem(LAST_EXTRACTED_MSG_KEY, id);
+    } else {
+      localStorage.removeItem(LAST_EXTRACTED_MSG_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+function normalizeFactForDedup(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[.,!?;:]+$/g, "")
+    .replace(/\s+/g, " ");
+}
+
+export function mergeExtractedMemory(
+  prev: CompanionMemoryData,
+  rawNewFacts: string[],
+  rawSessionSummary: string,
+  options?: { updateSessionId?: string | null }
+): {
+  next: CompanionMemoryData;
+  addedFactsCount: number;
+  summarySaved: boolean;
+  sessionId: string | null;
+} {
+  const existingNormalized = new Set(
+    prev.facts.map((f) => normalizeFactForDedup(f.text))
+  );
+
+  const uniqueNewFacts: CompanionMemoryData["facts"] = [];
+  const nowIso = new Date().toISOString();
+  const baseTs = Date.now();
+
+  for (const candidate of rawNewFacts) {
+    const cleaned = candidate.trim();
+    if (!cleaned) continue;
+    const norm = normalizeFactForDedup(cleaned);
+    if (!norm || existingNormalized.has(norm)) continue;
+    existingNormalized.add(norm);
+    uniqueNewFacts.push({
+      id: `fact-${baseTs}-${uniqueNewFacts.length}`,
+      text: cleaned,
+      createdAt: nowIso,
+    });
+  }
+
+  const trimmedSummary = rawSessionSummary.trim();
+  let nextSessions = prev.sessions;
+  let summarySaved = false;
+  let sessionId: string | null = options?.updateSessionId ?? null;
+
+  if (trimmedSummary) {
+    const normSummary = normalizeFactForDedup(trimmedSummary);
+    const existingTargetIdx = sessionId
+      ? prev.sessions.findIndex((s) => s.id === sessionId)
+      : -1;
+
+    if (existingTargetIdx >= 0) {
+      nextSessions = prev.sessions.map((s, idx) =>
+        idx === existingTargetIdx ? { ...s, summary: trimmedSummary } : s
+      );
+      summarySaved = true;
+    } else {
+      const latestNorm = prev.sessions[0]
+        ? normalizeFactForDedup(prev.sessions[0].summary)
+        : "";
+      if (normSummary !== latestNorm) {
+        const newSessionId = `sess-${baseTs}`;
+        sessionId = newSessionId;
+        nextSessions = [
+          {
+            id: newSessionId,
+            summary: trimmedSummary,
+            createdAt: nowIso,
+          },
+          ...prev.sessions,
+        ].slice(0, MAX_PERSISTED_SESSIONS);
+        summarySaved = true;
+      }
+    }
+  }
+
+  return {
+    next: {
+      facts: [...uniqueNewFacts, ...prev.facts].slice(0, MAX_PERSISTED_FACTS),
+      sessions: nextSessions,
+    },
+    addedFactsCount: uniqueNewFacts.length,
+    summarySaved,
+    sessionId,
+  };
 }
 
 // IndexedDB helpers for storing local .glb avatar files across sessions

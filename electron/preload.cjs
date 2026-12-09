@@ -13,4 +13,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
   searchWeb: (query, language) => {
     return ipcRenderer.invoke("search-web", query, language);
   },
+  loadPersistentStateSync: () => {
+    return ipcRenderer.sendSync("storage:load-sync");
+  },
+  savePersistentState: (patch) => {
+    ipcRenderer.send("storage:save", patch);
+  },
+  savePersistentStateSync: (patch) => {
+    return ipcRenderer.sendSync("storage:save-sync", patch);
+  },
+  getLocalGeminiApiKeySync: () => {
+    return ipcRenderer.sendSync("env:get-local-gemini-key-sync");
+  },
 });

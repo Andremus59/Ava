@@ -34,6 +34,11 @@ import {
   runClientWebSearchForDirectMode,
   shouldUseDirectGeminiClient,
 } from "../utils/apiTransport";
+import {
+  loadTranscripts,
+  markLastExtractedMessageId,
+  saveTranscripts,
+} from "../utils/storage";
 
 const CLIENT_SEARCH_WEB_TOOL: FunctionDeclaration = {
   name: "search_web",
@@ -93,6 +98,25 @@ function downsampleBuffer(
   return result;
 }
 
+function buildLiveInstructionWithRecentHistory(
+  baseInstruction: string,
+  transcripts: TranscriptEntry[],
+  companionName: string,
+  language: CompanionLanguage
+): string {
+  const recent = transcripts.slice(-10).filter((t) => t.text.trim());
+  if (recent.length === 0) return baseInstruction;
+  const isEn = language === "en";
+  const lines = recent.map(
+    (t) =>
+      `- ${t.role === "user" ? (isEn ? "User" : "Utilisateur") : companionName}: ${t.text.trim().slice(0, 260)}`
+  );
+  const header = isEn
+    ? "Recent ongoing conversation context (continue naturally from this):"
+    : "Contexte récent de la conversation en cours (poursuis naturellement à partir de ces échanges) :";
+  return `${baseInstruction}\n\n${header}\n${lines.join("\n")}`;
+}
+
 export function useCompanionLive({
   systemInstruction,
   voice,
@@ -118,7 +142,9 @@ export function useCompanionLive({
   >([]);
   const [responseTurnId, setResponseTurnId] = useState(0);
   const [webSearchNotice, setWebSearchNotice] = useState<string | null>(null);
-  const [transcripts, setTranscripts] = useState<TranscriptEntry[]>([]);
+  const [transcripts, setTranscripts] = useState<TranscriptEntry[]>(() =>
+    loadTranscripts()
+  );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [speakTextReplies, setSpeakTextReplies] = useState(true);
   const [previewingVoice, setPreviewingVoice] = useState<VoiceName | null>(null);
@@ -141,8 +167,9 @@ export function useCompanionLive({
   const prevVoiceRef = useRef(voice);
   const languageRef = useRef(language);
   const prevLanguageRef = useRef(language);
+  const companionNameRef = useRef(companionName);
   const webSearchEnabledRef = useRef(webSearchEnabled);
-  const transcriptsRef = useRef<TranscriptEntry[]>([]);
+  const transcriptsRef = useRef<TranscriptEntry[]>(transcripts);
 
   // TalkingHead audio playback sync refs
   const headSpeakingRef = useRef(false);
@@ -182,6 +209,10 @@ export function useCompanionLive({
   }, [language]);
 
   useEffect(() => {
+    companionNameRef.current = companionName;
+  }, [companionName]);
+
+  useEffect(() => {
     webSearchEnabledRef.current = webSearchEnabled;
     if (!webSearchEnabled) {
       setWebSearchNotice(null);
@@ -218,6 +249,7 @@ export function useCompanionLive({
 
   useEffect(() => {
     transcriptsRef.current = transcripts;
+    saveTranscripts(transcripts);
   }, [transcripts]);
 
   // Gently relax AI-driven mood back to null after being idle
@@ -658,7 +690,12 @@ export function useCompanionLive({
               ...(withTool
                 ? { tools: [{ functionDeclarations: [CLIENT_SEARCH_WEB_TOOL] }] }
                 : {}),
-              systemInstruction: systemInstructionRef.current,
+              systemInstruction: buildLiveInstructionWithRecentHistory(
+                systemInstructionRef.current,
+                transcriptsRef.current,
+                companionNameRef.current,
+                languageRef.current
+              ),
             },
             callbacks: {
               onmessage: (message: LiveServerMessage) => {
@@ -820,7 +857,12 @@ export function useCompanionLive({
       ws.send(
         JSON.stringify({
           type: "init",
-          systemInstruction: systemInstructionRef.current,
+          systemInstruction: buildLiveInstructionWithRecentHistory(
+            systemInstructionRef.current,
+            transcriptsRef.current,
+            companionNameRef.current,
+            languageRef.current
+          ),
           voiceName: voiceRef.current,
           language: languageRef.current,
           webSearchEnabled: webSearchEnabledRef.current,
@@ -1653,6 +1695,8 @@ export function useCompanionLive({
 
   const clearTranscripts = useCallback(() => {
     setTranscripts([]);
+    saveTranscripts([]);
+    markLastExtractedMessageId(null);
     setLiveSubtitle(null);
     setLiveSources([]);
     setLiveSearchEntryPoint([]);

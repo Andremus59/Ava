@@ -43,12 +43,12 @@ import {
   getDefaultVoiceForLanguage,
   isEnglishVoice,
   isFrenchVoice,
+  markLastExtractedMessageId,
+  mergeExtractedMemory,
 } from "../utils/storage";
 import {
-  buildApiUrl,
-  directExtractMemory,
+  extractMemoryFromTranscript,
   formatTransportError,
-  shouldUseDirectGeminiClient,
 } from "../utils/apiTransport";
 
 type SettingsTab = "identity" | "avatar3d" | "display" | "memory";
@@ -387,79 +387,40 @@ export function SettingsDrawer({
       }));
       const existingFactsList = memory.facts.map((f) => f.text);
 
-      let data: {
-        newFacts?: string[];
-        sessionSummary?: string;
-        error?: string;
-      };
+      const data = await extractMemoryFromTranscript({
+        transcript: payloadTranscript,
+        existingFacts: existingFactsList,
+        companionName: settings.name,
+        language: lang,
+      });
 
-      if (shouldUseDirectGeminiClient()) {
-        data = await directExtractMemory({
-          transcript: payloadTranscript,
-          existingFacts: existingFactsList,
-          companionName: settings.name,
-          language: lang,
-        });
-      } else {
-        const res = await fetch(buildApiUrl("/api/memory/extract"), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            transcript: payloadTranscript,
-            existingFacts: existingFactsList,
-            companionName: settings.name,
-            language: lang,
-          }),
-        });
+      let addedFactsCount = 0;
+      let summarySaved = false;
 
-        data = (await res.json()) as {
-          newFacts?: string[];
-          sessionSummary?: string;
-          error?: string;
-        };
+      onUpdateMemory((prev) => {
+        const merged = mergeExtractedMemory(
+          prev,
+          data.newFacts ?? [],
+          data.sessionSummary ?? ""
+        );
+        addedFactsCount = merged.addedFactsCount;
+        summarySaved = merged.summarySaved;
+        return merged.next;
+      });
 
-        if (!res.ok) {
-          throw new Error(
-            data.error ||
-              (isEn ? "Extraction failed." : "Erreur lors de l'extraction.")
-          );
-        }
+      const tailMsgId = transcripts[transcripts.length - 1]?.id ?? null;
+      if (tailMsgId) {
+        markLastExtractedMessageId(tailMsgId);
       }
 
-      const addedFacts = (data.newFacts ?? [])
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const summary = data.sessionSummary?.trim() ?? "";
-
-      onUpdateMemory((prev) => ({
-        facts: [
-          ...addedFacts.map((text, idx) => ({
-            id: `fact-${Date.now()}-${idx}`,
-            text,
-            createdAt: new Date().toISOString(),
-          })),
-          ...prev.facts,
-        ],
-        sessions: summary
-          ? [
-              {
-                id: `sess-${Date.now()}`,
-                summary,
-                createdAt: new Date().toISOString(),
-              },
-              ...prev.sessions,
-            ]
-          : prev.sessions,
-      }));
-
       setMemoryFeedback(
-        addedFacts.length > 0 || summary
+        addedFactsCount > 0 || summarySaved
           ? isEn
-            ? `Saved ${addedFacts.length} fact(s) and ${summary ? "1 summary" : "0 summaries"}.`
-            : `${addedFacts.length} fait(s) et ${summary ? "1 résumé" : "0 résumé"} enregistrés.`
+            ? `Saved ${addedFactsCount} new fact(s) and ${summarySaved ? "1 summary" : "0 new summaries"}.`
+            : `${addedFactsCount} nouveau(x) fait(s) et ${summarySaved ? "1 résumé" : "0 nouveau résumé"} enregistrés.`
           : isEn
-            ? "No new durable facts detected in this exchange."
-            : "Aucun nouveau fait durable détecté dans cet échange."
+            ? "Everything from this exchange is already saved in memory."
+            : "Tout ce qui est important dans cet échange est déjà enregistré en mémoire."
       );
     } catch (err) {
       setMemoryFeedback(formatTransportError(err, lang, "memory"));
@@ -1728,8 +1689,8 @@ export function SettingsDrawer({
                   </div>
                   <div className="mt-0.5 text-[11px] text-zinc-400">
                     {isEn
-                      ? `${transcripts.length} message(s) in session`
-                      : `${transcripts.length} échange(s) en cours`}
+                      ? `${transcripts.length} message(s) · Auto-saved locally`
+                      : `${transcripts.length} échange(s) · Sauvegarde auto locale`}
                   </div>
                 </div>
                 <button

@@ -19,6 +19,7 @@ import type {
 import { resolveCompanionMood } from "./utils/emotionParser";
 import { UI_COPY } from "./utils/i18n";
 import type { ShapeKeyInspectionResult } from "./utils/shapeKeyMapper";
+import { extractMemoryFromTranscript } from "./utils/apiTransport";
 import {
   AVATURN_PRESET_MODEL,
   DEFAULT_CUSTOM_INSTRUCTIONS_EN,
@@ -29,12 +30,16 @@ import {
   buildDynamicSystemInstruction,
   clearStoredModelsDB,
   deleteLocalGlbModel,
+  flushPersistentStateSync,
   getDefaultVoiceForLanguage,
+  getLastExtractedMessageId,
   isEnglishVoice,
   isFrenchVoice,
   loadLocalGlbModels,
   loadMemory,
   loadSettings,
+  markLastExtractedMessageId,
+  mergeExtractedMemory,
   saveLocalGlbModel,
   saveMemory,
   saveSettings,
@@ -198,6 +203,137 @@ export default function App() {
     talkingHeadRef,
   });
 
+  // Keep latest refs so window close synchronously flushes to Electron disk (%APPDATA%)
+  const latestSettingsRef = useRef(settings);
+  const latestMemoryRef = useRef(memory);
+  const latestTranscriptsRef = useRef(transcripts);
+
+  useEffect(() => {
+    latestSettingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    latestMemoryRef.current = memory;
+  }, [memory]);
+
+  useEffect(() => {
+    latestTranscriptsRef.current = transcripts;
+  }, [transcripts]);
+
+  useEffect(() => {
+    const handleFlushOnClose = () => {
+      flushPersistentStateSync({
+        settings: latestSettingsRef.current,
+        memory: latestMemoryRef.current,
+        transcripts: latestTranscriptsRef.current,
+      });
+    };
+    window.addEventListener("beforeunload", handleFlushOnClose);
+    window.addEventListener("pagehide", handleFlushOnClose);
+    return () => {
+      window.removeEventListener("beforeunload", handleFlushOnClose);
+      window.removeEventListener("pagehide", handleFlushOnClose);
+    };
+  }, []);
+
+  // Automatic background memory extraction (after live calls end, after 6 new turns, or 8s idle)
+  const isAutoExtractingRef = useRef(false);
+  const activeAutoSessionIdRef = useRef<string | null>(null);
+  const wasLiveConnectedRef = useRef(false);
+  const autoExtractTimerRef = useRef<number | null>(null);
+
+  const runBackgroundMemoryExtraction = useCallback(async () => {
+    if (isAutoExtractingRef.current) return;
+    const currentTranscripts = latestTranscriptsRef.current;
+    if (currentTranscripts.length < 2) return;
+
+    const lastExtractedId = getLastExtractedMessageId();
+    const lastIdx = lastExtractedId
+      ? currentTranscripts.findIndex((t) => t.id === lastExtractedId)
+      : -1;
+    const unextractedTurns =
+      lastIdx >= 0
+        ? currentTranscripts.slice(lastIdx + 1)
+        : currentTranscripts;
+    if (unextractedTurns.length < 2) return;
+
+    const tailMsgId = currentTranscripts[currentTranscripts.length - 1]?.id ?? null;
+    isAutoExtractingRef.current = true;
+    try {
+      const result = await extractMemoryFromTranscript({
+        transcript: currentTranscripts.slice(-24).map((t) => ({
+          role: t.role === "companion" ? "model" : "user",
+          text: t.text,
+        })),
+        existingFacts: latestMemoryRef.current.facts.map((f) => f.text),
+        companionName: latestSettingsRef.current.name,
+        language: latestSettingsRef.current.language,
+      });
+
+      if (result.newFacts.length > 0 || result.sessionSummary.trim()) {
+        let resolvedSessionId = activeAutoSessionIdRef.current;
+        setMemory((prev) => {
+          const merged = mergeExtractedMemory(
+            prev,
+            result.newFacts,
+            result.sessionSummary,
+            { updateSessionId: activeAutoSessionIdRef.current }
+          );
+          resolvedSessionId = merged.sessionId;
+          return merged.next;
+        });
+        if (resolvedSessionId) {
+          activeAutoSessionIdRef.current = resolvedSessionId;
+        }
+      }
+      if (tailMsgId) {
+        markLastExtractedMessageId(tailMsgId);
+      }
+    } catch {
+      // Background auto-extraction fails silently so it never interrupts the user
+    } finally {
+      isAutoExtractingRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (autoExtractTimerRef.current !== null) {
+      window.clearTimeout(autoExtractTimerRef.current);
+      autoExtractTimerRef.current = null;
+    }
+
+    const wasLive = wasLiveConnectedRef.current;
+    wasLiveConnectedRef.current = isLiveConnected;
+
+    const lastExtractedId = getLastExtractedMessageId();
+    const lastIdx = lastExtractedId
+      ? transcripts.findIndex((t) => t.id === lastExtractedId)
+      : -1;
+    const unextractedCount =
+      lastIdx >= 0
+        ? transcripts.length - 1 - lastIdx
+        : transcripts.length;
+
+    if (unextractedCount < 2) return;
+
+    if ((wasLive && !isLiveConnected) || unextractedCount >= 6) {
+      void runBackgroundMemoryExtraction();
+      return;
+    }
+
+    autoExtractTimerRef.current = window.setTimeout(() => {
+      autoExtractTimerRef.current = null;
+      void runBackgroundMemoryExtraction();
+    }, 8000);
+
+    return () => {
+      if (autoExtractTimerRef.current !== null) {
+        window.clearTimeout(autoExtractTimerRef.current);
+        autoExtractTimerRef.current = null;
+      }
+    };
+  }, [isLiveConnected, runBackgroundMemoryExtraction, transcripts]);
+
   const activeMood = useMemo(
     () =>
       resolveCompanionMood({
@@ -329,6 +465,8 @@ export default function App() {
     stopLiveSession();
     stopScreenShare();
     clearTranscripts();
+    activeAutoSessionIdRef.current = null;
+    markLastExtractedMessageId(null);
     await clearStoredModelsDB();
     localModelsRef.current.forEach((m) => {
       if (m.url.startsWith("blob:")) URL.revokeObjectURL(m.url);

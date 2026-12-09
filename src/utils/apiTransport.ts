@@ -54,7 +54,11 @@ export function getClientGeminiApiKey(): string {
     typeof process !== "undefined"
       ? process?.env?.GEMINI_API_KEY || process?.env?.API_KEY
       : undefined;
-  const candidate = String(fromVite || fromProcess || "").trim();
+  const fromElectron =
+    typeof window !== "undefined"
+      ? window.electronAPI?.getLocalGeminiApiKeySync?.()
+      : undefined;
+  const candidate = String(fromVite || fromProcess || fromElectron || "").trim();
   if (
     !candidate ||
     candidate === "MY_GEMINI_API_KEY" ||
@@ -901,12 +905,55 @@ export async function directExtractMemory(params: {
     },
   });
 
-  const parsed = JSON.parse((response.text ?? "{}").trim()) as {
+  const cleanedJson = (response.text ?? "{}")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  const parsed = JSON.parse(cleanedJson || "{}") as {
     newFacts?: string[];
     sessionSummary?: string;
   };
   return {
     newFacts: Array.isArray(parsed.newFacts) ? parsed.newFacts : [],
     sessionSummary: parsed.sessionSummary ?? "",
+  };
+}
+
+export async function extractMemoryFromTranscript(params: {
+  transcript: Array<{ role: string; text: string }>;
+  existingFacts: string[];
+  companionName: string;
+  language: CompanionLanguage;
+}): Promise<{ newFacts: string[]; sessionSummary: string }> {
+  if (shouldUseDirectGeminiClient()) {
+    return directExtractMemory(params);
+  }
+
+  const res = await fetch(buildApiUrl("/api/memory/extract"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as {
+    newFacts?: string[];
+    sessionSummary?: string;
+    error?: string;
+  };
+
+  if (!res.ok) {
+    throw new Error(
+      data.error ||
+        (params.language === "en"
+          ? "Memory extraction failed."
+          : "Erreur lors de l'extraction de la mémoire.")
+    );
+  }
+
+  return {
+    newFacts: Array.isArray(data.newFacts) ? data.newFacts : [],
+    sessionSummary: typeof data.sessionSummary === "string" ? data.sessionSummary : "",
   };
 }

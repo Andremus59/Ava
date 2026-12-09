@@ -1,7 +1,80 @@
 const { app, BrowserWindow, desktopCapturer, ipcMain, session } = require("electron");
+const fs = require("fs");
 const path = require("path");
 
 let mainWindow = null;
+
+function getPersistenceFilePath() {
+  const userDataDir = app.getPath("userData");
+  return path.join(userDataDir, "ava-persistence.json");
+}
+
+function readPersistenceStore() {
+  try {
+    const filePath = getPersistenceFilePath();
+    if (!fs.existsSync(filePath)) return {};
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (err) {
+    console.error("Erreur lecture mémoire Electron:", err);
+    return {};
+  }
+}
+
+function writePersistenceStore(patch) {
+  try {
+    if (!patch || typeof patch !== "object") return false;
+    const filePath = getPersistenceFilePath();
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const current = readPersistenceStore();
+    const merged = { ...current, ...patch };
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(merged, null, 2), "utf8");
+    fs.renameSync(tmpPath, filePath);
+    return true;
+  } catch (err) {
+    console.error("Erreur écriture mémoire Electron:", err);
+    return false;
+  }
+}
+
+function readLocalEnvGeminiKey() {
+  const direct =
+    process.env.VITE_GEMINI_API_KEY ||
+    process.env.GEMINI_API_KEY ||
+    process.env.API_KEY ||
+    "";
+  if (direct && direct !== "MY_GEMINI_API_KEY") {
+    return String(direct).trim();
+  }
+  const candidates = [
+    path.join(__dirname, "../.env.local"),
+    path.join(__dirname, "../.env"),
+    path.join(process.cwd(), ".env.local"),
+    path.join(process.cwd(), ".env"),
+  ];
+  for (const envPath of candidates) {
+    try {
+      if (!fs.existsSync(envPath)) continue;
+      const content = fs.readFileSync(envPath, "utf8");
+      for (const keyName of ["VITE_GEMINI_API_KEY", "GEMINI_API_KEY", "API_KEY"]) {
+        const match = content.match(
+          new RegExp(`^\\s*${keyName}\\s*=\\s*(.+?)\\s*$`, "m")
+        );
+        if (match && match[1]) {
+          const cleaned = match[1].replace(/^["']|["']$/g, "").trim();
+          if (cleaned && cleaned !== "MY_GEMINI_API_KEY") {
+            return cleaned;
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable env file
+    }
+  }
+  return "";
+}
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -60,6 +133,23 @@ function createWindow() {
     query: { overlay: "1" },
   });
 }
+
+// Persistance disque fiable sous Windows (%APPDATA%/.../ava-persistence.json)
+ipcMain.on("storage:load-sync", (event) => {
+  event.returnValue = readPersistenceStore();
+});
+
+ipcMain.on("storage:save", (_event, patch) => {
+  writePersistenceStore(patch);
+});
+
+ipcMain.on("storage:save-sync", (event, patch) => {
+  event.returnValue = writePersistenceStore(patch);
+});
+
+ipcMain.on("env:get-local-gemini-key-sync", (event) => {
+  event.returnValue = readLocalEnvGeminiKey();
+});
 
 // Gestion du survol (clic-à-travers vs zones interactives)
 ipcMain.on("set-ignore-mouse-events", (event, ignore, options) => {

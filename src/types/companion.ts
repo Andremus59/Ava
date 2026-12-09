@@ -101,6 +101,13 @@ export interface TranscriptEntry {
   timestamp: number;
 }
 
+export interface ElectronPersistentStore {
+  settings?: Partial<CompanionSettings>;
+  memory?: CompanionMemoryData;
+  transcripts?: TranscriptEntry[];
+  updatedAt?: string;
+}
+
 export interface ElectronAPI {
   setIgnoreMouseEvents?: (
     ignore: boolean,
@@ -117,6 +124,10 @@ export interface ElectronAPI {
     sources?: WebSearchSource[];
     error?: string;
   }>;
+  loadPersistentStateSync?: () => ElectronPersistentStore | null;
+  savePersistentState?: (patch: ElectronPersistentStore) => void;
+  savePersistentStateSync?: (patch: ElectronPersistentStore) => boolean;
+  getLocalGeminiApiKeySync?: () => string;
 }
 
 declare global {
