@@ -101,6 +101,13 @@ export interface TranscriptEntry {
   timestamp: number;
 }
 
+export interface WindowBounds {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+}
+
 export interface ElectronPersistentStore {
   settings?: Partial<CompanionSettings>;
   memory?: CompanionMemoryData;
@@ -108,6 +115,7 @@ export interface ElectronPersistentStore {
   lastExtractedMessageId?: string | null;
   activeSessionId?: string | null;
   memoryClearedAt?: string | null;
+  windowBounds?: WindowBounds;
   updatedAt?: string;
 }
 
@@ -118,6 +126,8 @@ export interface ElectronAPI {
   ) => void;
   moveWindow?: (deltaX: number, deltaY: number) => void;
   setWindowPosition?: (x: number, y: number) => void;
+  getWindowBoundsSync?: () => WindowBounds | null;
+  setWindowBounds?: (bounds: WindowBounds) => void;
   searchWeb?: (
     query: string,
     language?: CompanionLanguage

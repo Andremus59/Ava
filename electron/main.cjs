@@ -1,4 +1,4 @@
-const { app, BrowserWindow, desktopCapturer, ipcMain, session } = require("electron");
+const { app, BrowserWindow, desktopCapturer, ipcMain, screen, session } = require("electron");
 const fs = require("fs");
 const path = require("path");
 
@@ -136,15 +136,53 @@ function readLocalEnvGeminiKey() {
   return "";
 }
 
+function resolveInitialWindowBounds() {
+  const DEFAULT_WIDTH = 420;
+  const DEFAULT_HEIGHT = 620;
+  const MIN_WIDTH = 300;
+  const MIN_HEIGHT = 380;
+
+  try {
+    const saved = readPersistenceStore()?.windowBounds;
+    if (saved && typeof saved === "object") {
+      const width = Math.max(MIN_WIDTH, Math.round(Number(saved.width) || DEFAULT_WIDTH));
+      const height = Math.max(MIN_HEIGHT, Math.round(Number(saved.height) || DEFAULT_HEIGHT));
+      const hasPos = Number.isFinite(saved.x) && Number.isFinite(saved.y);
+      if (hasPos) {
+        const x = Math.round(Number(saved.x));
+        const y = Math.round(Number(saved.y));
+        const display = screen.getDisplayMatching({ x, y, width, height });
+        const area = display?.workArea;
+        if (area) {
+          const clampedWidth = Math.min(width, area.width);
+          const clampedHeight = Math.min(height, area.height);
+          const clampedX = Math.max(area.x, Math.min(x, area.x + area.width - 120));
+          const clampedY = Math.max(area.y, Math.min(y, area.y + area.height - 120));
+          return { x: clampedX, y: clampedY, width: clampedWidth, height: clampedHeight };
+        }
+        return { x, y, width, height };
+      }
+      return { width, height };
+    }
+  } catch {
+    // Fallback to default window size
+  }
+  return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT };
+}
+
 function createWindow() {
+  const initialBounds = resolveInitialWindowBounds();
+
   mainWindow = new BrowserWindow({
-    width: 420,
-    height: 620,
+    ...initialBounds,
+    minWidth: 300,
+    minHeight: 380,
     frame: false,
     transparent: true,
     hasShadow: false,
     alwaysOnTop: true,
     resizable: true,
+    maximizable: false,
     backgroundColor: "#00000000",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -188,6 +226,20 @@ function createWindow() {
   // Clic-à-travers par défaut au démarrage (forward: true détecte le survol)
   mainWindow.setIgnoreMouseEvents(true, { forward: true });
 
+  // Sauvegarde automatique des dimensions et position de la fenêtre
+  let boundsSaveTimer = null;
+  const scheduleBoundsSave = () => {
+    if (boundsSaveTimer) clearTimeout(boundsSaveTimer);
+    boundsSaveTimer = setTimeout(() => {
+      boundsSaveTimer = null;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        writePersistenceStore({ windowBounds: mainWindow.getBounds() });
+      }
+    }, 350);
+  };
+  mainWindow.on("resized", scheduleBoundsSave);
+  mainWindow.on("moved", scheduleBoundsSave);
+
   // Compile et sauvegarde automatiquement les échanges non compilés à la fermeture
   let isClosingSafely = false;
   let closeInFlight = false;
@@ -198,6 +250,8 @@ function createWindow() {
     closeInFlight = true;
 
     const targetWin = mainWindow;
+    const latestBounds =
+      targetWin && !targetWin.isDestroyed() ? targetWin.getBounds() : undefined;
     let snapshotResolved = false;
 
     const finalizeAndClose = async (snapshot) => {
@@ -225,6 +279,7 @@ function createWindow() {
 
         safeAtomicWriteJson(getPersistenceFilePath(), {
           ...merged,
+          ...(latestBounds ? { windowBounds: latestBounds } : {}),
           memory: compiled.memory,
           transcripts: compiled.transcripts,
           lastExtractedMessageId: compiled.lastExtractedMessageId,
@@ -329,6 +384,29 @@ ipcMain.on("set-window-position", (event, x, y) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win || win.isDestroyed()) return;
   win.setPosition(Math.round(Number(x || 0)), Math.round(Number(y || 0)));
+});
+
+// Lecture & mise à jour des dimensions/position de la fenêtre (redimensionnement frameless Windows)
+ipcMain.on("get-window-bounds-sync", (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || win.isDestroyed()) {
+    event.returnValue = null;
+    return;
+  }
+  event.returnValue = win.getBounds();
+});
+
+ipcMain.on("set-window-bounds", (event, rawBounds) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || win.isDestroyed() || !rawBounds || typeof rawBounds !== "object") {
+    return;
+  }
+  const current = win.getBounds();
+  const width = Math.max(300, Math.round(Number(rawBounds.width ?? current.width)));
+  const height = Math.max(380, Math.round(Number(rawBounds.height ?? current.height)));
+  const x = Number.isFinite(rawBounds.x) ? Math.round(Number(rawBounds.x)) : current.x;
+  const y = Number.isFinite(rawBounds.y) ? Math.round(Number(rawBounds.y)) : current.y;
+  win.setBounds({ x, y, width, height });
 });
 
 const ELECTRON_WEATHER_RE =

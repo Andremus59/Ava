@@ -1,0 +1,23 @@
+🌐 **Français** | **English** *(below)*
+
+---
+
+## 🇫🇷 Mise à jour — Ava (Lecture mémoire au démarrage & Fenêtre redimensionnable)
+
+Cette mise à jour fiabilise la vérification de la mémoire persistante au lancement et améliore l'ergonomie de la fenêtre sans bordure ainsi que le placement des contrôles autour de l'avatar 3D.
+
+### 🛠️ Nouveautés et améliorations
+- **Vérification de lecture mémoire au lancement :** Appel explicite de la fonction de lecture de la mémoire persistante juste après l'initialisation (côté processus principal Electron et interface React) avec journalisation des données chargées.
+- **Fenêtre Electron sans bordure redimensionnable :** Redimensionnement actif depuis tous les bords et coins (taille minimale `300×380`), sauvegarde automatique des dimensions et de la position, et mise à l'échelle fluide du modèle 3D, y compris en mode transparent.
+- **Alignement compact des contrôles :** La barre de navigation inférieure et les sous-titres sont désormais positionnés directement au ras du bas du modèle 3D avec un espacement réduit pour garder les commandes proches de l'avatar.
+
+---
+
+## 🇬🇧 Update — Ava (Startup Memory Verification & Resizable Frameless Window)
+
+This update adds explicit startup verification for persistent memory loading and improves frameless window ergonomics along with control alignment around the 3D avatar.
+
+### 🛠️ New Features & Improvements
+- **Startup Memory Read Verification:** Explicit call to the persistent memory read function right after initialization (across both Electron main process and React UI) with console logging of loaded data.
+- **Resizable Frameless Electron Window:** Full resizing support from all edges and corners (`300×380` minimum size), automatic saving of window dimensions and position, and smooth 3D model scaling, even in transparent mode.
+- **Compact Bottom Control Alignment:** The bottom navigation bar and subtitles now sit flush beneath the 3D model with reduced spacing to keep controls close to the avatar.

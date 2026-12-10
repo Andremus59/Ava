@@ -69,11 +69,11 @@ export interface TalkingHeadAvatarProps {
 
 const SIZE_CLASSES: Record<AvatarSize, string> = {
   compact:
-    "h-[min(340px,calc(100vh-128px))] w-[min(280px,calc(100vw-20px))] sm:h-[min(380px,calc(100vh-140px))] sm:w-[320px]",
+    "h-[clamp(240px,64vh,640px)] w-[clamp(220px,74vw,560px)]",
   medium:
-    "h-[min(430px,calc(100vh-122px))] w-[min(340px,calc(100vw-20px))] sm:h-[min(500px,calc(100vh-140px))] sm:w-[400px]",
+    "h-[clamp(280px,74vh,820px)] w-[clamp(260px,86vw,720px)]",
   large:
-    "h-[min(520px,calc(100vh-114px))] w-[min(400px,calc(100vw-20px))] sm:h-[min(600px,calc(100vh-140px))] sm:w-[480px]",
+    "h-[clamp(320px,82vh,980px)] w-[clamp(300px,94vw,900px)]",
 };
 
 const MOUTH_MORPH_KEYS = [
@@ -1313,7 +1313,7 @@ export const TalkingHeadAvatar = forwardRef<
         title={copy.dragWindowTitle}
         className={`${
           hasElectronIpcDrag ? "app-no-drag" : "app-drag-region"
-        } mt-0.5 flex cursor-grab items-center gap-2 rounded-lg px-3 py-0.5 text-[11px] sm:text-xs tracking-wide text-zinc-400 transition-colors hover:text-zinc-200 active:cursor-grabbing`}
+        } -mt-1 flex cursor-grab items-center gap-2 rounded-lg px-3 py-0.5 text-[11px] sm:text-xs tracking-wide text-zinc-400 transition-colors hover:text-zinc-200 active:cursor-grabbing`}
       >
         <span>{displayLabel}</span>
       </div>

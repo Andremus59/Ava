@@ -10,6 +10,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
   setWindowPosition: (x, y) => {
     ipcRenderer.send("set-window-position", x, y);
   },
+  getWindowBoundsSync: () => {
+    return ipcRenderer.sendSync("get-window-bounds-sync");
+  },
+  setWindowBounds: (bounds) => {
+    ipcRenderer.send("set-window-bounds", bounds);
+  },
   searchWeb: (query, language) => {
     return ipcRenderer.invoke("search-web", query, language);
   },

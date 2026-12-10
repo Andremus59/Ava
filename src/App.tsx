@@ -928,6 +928,130 @@ export default function App() {
     [leaveInteractiveRegion]
   );
 
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const onResizeEdgeEnter = useCallback(
+    () => enterInteractiveRegion("resize-edge"),
+    [enterInteractiveRegion]
+  );
+  const onResizeEdgeLeave = useCallback(
+    () => leaveInteractiveRegion("resize-edge"),
+    [leaveInteractiveRegion]
+  );
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
+
+  const hasElectronResize =
+    typeof window !== "undefined" &&
+    Boolean(
+      window.electronAPI?.getWindowBoundsSync &&
+        window.electronAPI?.setWindowBounds
+    );
+
+  const startWindowResize = useCallback(
+    (
+      edge:
+        | "n"
+        | "s"
+        | "e"
+        | "w"
+        | "ne"
+        | "nw"
+        | "se"
+        | "sw",
+      e: React.MouseEvent<HTMLDivElement>
+    ) => {
+      if (e.button !== 0) return;
+      const api = window.electronAPI;
+      if (!api?.getWindowBoundsSync || !api?.setWindowBounds) return;
+      const initialBounds = api.getWindowBoundsSync();
+      if (!initialBounds) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      api.setIgnoreMouseEvents?.(false);
+      resizeCleanupRef.current?.();
+
+      const startScreenX = e.screenX;
+      const startScreenY = e.screenY;
+      const startX = initialBounds.x ?? window.screenX;
+      const startY = initialBounds.y ?? window.screenY;
+      const startW = initialBounds.width;
+      const startH = initialBounds.height;
+      const MIN_W = 300;
+      const MIN_H = 380;
+
+      let latestScreenX = startScreenX;
+      let latestScreenY = startScreenY;
+      let rafId = 0;
+
+      const applyResize = () => {
+        rafId = 0;
+        const dx = latestScreenX - startScreenX;
+        const dy = latestScreenY - startScreenY;
+
+        let nextX = startX;
+        let nextY = startY;
+        let nextW = startW;
+        let nextH = startH;
+
+        if (edge.includes("e")) {
+          nextW = Math.max(MIN_W, startW + dx);
+        }
+        if (edge.includes("s")) {
+          nextH = Math.max(MIN_H, startH + dy);
+        }
+        if (edge.includes("w")) {
+          const proposedW = startW - dx;
+          nextW = Math.max(MIN_W, proposedW);
+          nextX = startX + (startW - nextW);
+        }
+        if (edge.includes("n")) {
+          const proposedH = startH - dy;
+          nextH = Math.max(MIN_H, proposedH);
+          nextY = startY + (startH - nextH);
+        }
+
+        api.setWindowBounds?.({
+          x: Math.round(nextX),
+          y: Math.round(nextY),
+          width: Math.round(nextW),
+          height: Math.round(nextH),
+        });
+      };
+
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        latestScreenX = moveEvent.screenX;
+        latestScreenY = moveEvent.screenY;
+        if (!rafId) {
+          rafId = window.requestAnimationFrame(applyResize);
+        }
+      };
+
+      const cleanup = () => {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          applyResize();
+        }
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", cleanup);
+        window.removeEventListener("blur", cleanup);
+        resizeCleanupRef.current = null;
+        leaveInteractiveRegion("resize-edge");
+      };
+
+      resizeCleanupRef.current = cleanup;
+      window.addEventListener("mousemove", onMouseMove);
+      window.addEventListener("mouseup", cleanup);
+      window.addEventListener("blur", cleanup);
+    },
+    [leaveInteractiveRegion]
+  );
+
   const handleClearError = useCallback(() => {
     hoveredRegionsRef.current.delete("top-bar");
     clearError();
@@ -995,7 +1119,7 @@ export default function App() {
       onMouseEnter={!isTransparentOverlay ? () => setIsStageHovered(true) : undefined}
       onMouseLeave={!isTransparentOverlay ? () => setIsStageHovered(false) : undefined}
       onTouchStart={() => setIsStageHovered(true)}
-      className={`relative flex h-full w-full flex-col items-center justify-between overflow-hidden px-2.5 py-2 sm:px-4 sm:py-4 transition-colors duration-300 ${
+      className={`relative flex h-full w-full flex-col items-center justify-between overflow-hidden px-2 py-1 sm:px-3 sm:py-2 transition-colors duration-300 ${
         isTransparentOverlay ? "pointer-events-none" : "pointer-events-auto"
       } ${backdropClass}`}
     >
@@ -1076,12 +1200,12 @@ export default function App() {
       </div>
 
       {/* Center Focal Anchor: Real-Time 3D TalkingHead Avatar */}
-      <main className="pointer-events-none flex min-h-0 flex-1 items-center justify-center">
+      <main className="pointer-events-none flex min-h-0 flex-1 items-end justify-center pb-0">
         <div
           onMouseEnter={onBustEnter}
           onMouseLeave={onBustLeave}
           onTouchStart={() => setIsStageHovered(true)}
-          className="pointer-events-auto relative flex flex-col items-center justify-center"
+          className="pointer-events-auto relative flex flex-col items-center justify-end"
         >
           <TalkingHeadAvatar
             ref={talkingHeadRef}
@@ -1110,7 +1234,7 @@ export default function App() {
       </main>
 
       {/* Bottom Area: Discreet Subtitles & Hover-Only Minimalist Control Dock */}
-      <div className="pointer-events-none z-30 flex w-full shrink-0 flex-col items-center gap-1.5 sm:gap-2.5 pb-0.5 sm:pb-1">
+      <div className="pointer-events-none z-30 flex w-full shrink-0 flex-col items-center gap-1 pb-1.5">
         <SubtitleBar
           visible={settings.display.showSubtitles}
           subtitle={liveSubtitle}
@@ -1175,11 +1299,79 @@ export default function App() {
       } ${outerBackdropClass}`}
     >
       {settings.display.compactWindowFrame ? (
-        <div className="pointer-events-auto relative h-[600px] w-[430px] max-h-[94vh] max-w-[94vw] overflow-hidden rounded-[28px] border border-white/12 shadow-[0_32px_90px_rgba(0,0,0,0.9)]">
+        <div
+          className={`pointer-events-auto relative overflow-hidden rounded-[28px] border border-white/12 shadow-[0_32px_90px_rgba(0,0,0,0.9)] ${
+            hasElectronResize
+              ? "h-[calc(100vh-14px)] w-[calc(100vw-14px)]"
+              : "h-[min(640px,94vh)] w-[min(460px,94vw)]"
+          }`}
+        >
           {stageContent}
         </div>
       ) : (
         stageContent
+      )}
+
+      {/* Invisible Electron frameless window resize borders & corners */}
+      {hasElectronResize && (
+        <>
+          <div
+            onMouseEnter={onResizeEdgeEnter}
+            onMouseLeave={onResizeEdgeLeave}
+            onMouseDown={(e) => startWindowResize("n", e)}
+            className="app-no-drag pointer-events-auto fixed inset-x-3 top-0 z-40 h-1.5 cursor-ns-resize"
+          />
+          <div
+            onMouseEnter={onResizeEdgeEnter}
+            onMouseLeave={onResizeEdgeLeave}
+            onMouseDown={(e) => startWindowResize("s", e)}
+            className="app-no-drag pointer-events-auto fixed inset-x-3 bottom-0 z-40 h-1.5 cursor-ns-resize"
+          />
+          <div
+            onMouseEnter={onResizeEdgeEnter}
+            onMouseLeave={onResizeEdgeLeave}
+            onMouseDown={(e) => startWindowResize("w", e)}
+            className="app-no-drag pointer-events-auto fixed inset-y-3 left-0 z-40 w-1.5 cursor-ew-resize"
+          />
+          <div
+            onMouseEnter={onResizeEdgeEnter}
+            onMouseLeave={onResizeEdgeLeave}
+            onMouseDown={(e) => startWindowResize("e", e)}
+            className="app-no-drag pointer-events-auto fixed inset-y-3 right-0 z-40 w-1.5 cursor-ew-resize"
+          />
+          <div
+            onMouseEnter={onResizeEdgeEnter}
+            onMouseLeave={onResizeEdgeLeave}
+            onMouseDown={(e) => startWindowResize("nw", e)}
+            className="app-no-drag pointer-events-auto fixed left-0 top-0 z-50 h-3.5 w-3.5 cursor-nwse-resize"
+          />
+          <div
+            onMouseEnter={onResizeEdgeEnter}
+            onMouseLeave={onResizeEdgeLeave}
+            onMouseDown={(e) => startWindowResize("ne", e)}
+            className="app-no-drag pointer-events-auto fixed right-0 top-0 z-50 h-3.5 w-3.5 cursor-nesw-resize"
+          />
+          <div
+            onMouseEnter={onResizeEdgeEnter}
+            onMouseLeave={onResizeEdgeLeave}
+            onMouseDown={(e) => startWindowResize("sw", e)}
+            className="app-no-drag pointer-events-auto fixed bottom-0 left-0 z-50 h-3.5 w-3.5 cursor-nesw-resize"
+          />
+          <div
+            onMouseEnter={onResizeEdgeEnter}
+            onMouseLeave={onResizeEdgeLeave}
+            onMouseDown={(e) => startWindowResize("se", e)}
+            className="app-no-drag group pointer-events-auto fixed bottom-0 right-0 z-50 flex h-4 w-4 cursor-nwse-resize items-end justify-end p-1"
+          >
+            <span
+              className={`h-2 w-2 rounded-br border-b-2 border-r-2 transition-opacity ${
+                controlsVisible
+                  ? "border-white/35 opacity-100"
+                  : "border-white/25 opacity-0 group-hover:opacity-100"
+              }`}
+            />
+          </div>
+        </>
       )}
 
       {/* Customization & Memory Slide-Over Drawer (closed by default) */}
