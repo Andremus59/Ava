@@ -14,6 +14,7 @@ import {
 } from "@google/genai";
 import {
   performFallbackWebSearch,
+  shouldTriggerWebSearch,
   type WebSearchSource,
 } from "./server/webSearchFallback.ts";
 
@@ -31,7 +32,7 @@ function canUseNativeSearchGrounding(): boolean {
 const SEARCH_WEB_TOOL_DECLARATION: FunctionDeclaration = {
   name: "search_web",
   description:
-    "Search the live web for recent news, current events, weather, sports scores, or verifiable facts. Use this whenever web search is enabled and up-to-date or external information is helpful.",
+    "Search the live web ONLY when the user explicitly requests a web search or asks about weather, recent news, live sports scores, current prices/rates, or verifiable real-time external facts. NEVER call this for normal conversation, personal/memory chat, creative tasks, coding advice, or screen analysis.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -549,6 +550,12 @@ async function startServer() {
         ...(withNativeSearch ? { tools: [{ googleSearch: {} }] } : {}),
       });
 
+      const shouldUseSearchForTurn =
+        Boolean(webSearchEnabled) &&
+        shouldTriggerWebSearch(message.trim(), {
+          hasScreenContext: Boolean(screenImageBase64),
+        });
+
       const runFallbackSearchAndNote = async () => {
         const fallback = await performFallbackWebSearch(message.trim(), language);
         return fallback;
@@ -606,7 +613,7 @@ async function startServer() {
           };
           let webSearchNotice: string | undefined;
 
-          if (webSearchEnabled && canUseNativeSearchGrounding()) {
+          if (shouldUseSearchForTurn && canUseNativeSearchGrounding()) {
             try {
               result = await runStreamAttempt(true);
             } catch (searchErr) {
@@ -623,7 +630,7 @@ async function startServer() {
                 throw searchErr;
               }
             }
-          } else if (webSearchEnabled) {
+          } else if (shouldUseSearchForTurn) {
             const fallback = await runFallbackSearchAndNote();
             if (fallback.hasResults) {
               result = await runStreamAttempt(false, fallback.contextBlock);
@@ -666,7 +673,7 @@ async function startServer() {
       let searchEntryPoint: SearchEntryPointChip[] = [];
       let response;
 
-      if (webSearchEnabled && canUseNativeSearchGrounding()) {
+      if (shouldUseSearchForTurn && canUseNativeSearchGrounding()) {
         try {
           response = await withRetry(() =>
             ai.models.generateContent({
@@ -704,7 +711,7 @@ async function startServer() {
             throw searchErr;
           }
         }
-      } else if (webSearchEnabled) {
+      } else if (shouldUseSearchForTurn) {
         const fallback = await runFallbackSearchAndNote();
         if (fallback.hasResults) {
           sources = fallback.sources;
@@ -1127,7 +1134,13 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
         });
       };
 
-      if (webSearchEnabled) {
+      const shouldUseSearchForLiveTurn =
+        Boolean(webSearchEnabled) &&
+        shouldTriggerWebSearch(message.trim(), {
+          hasScreenContext: Boolean(cleanScreenImageBase64),
+        });
+
+      if (shouldUseSearchForLiveTurn) {
         const searchResult = await performLiveSearchSynthesis(
           message.trim(),
           language
@@ -1657,8 +1670,30 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
                             const query = String(
                               (call.args as { query?: unknown })?.query ?? ""
                             ).trim();
+                            const effectiveQuery = query || pendingUserText || "";
+                            const hasRecentScreen =
+                              lastVideoSentAt > 0 &&
+                              Date.now() - lastVideoSentAt < 6000;
+                            if (
+                              !shouldTriggerWebSearch(effectiveQuery, {
+                                hasScreenContext: hasRecentScreen,
+                              })
+                            ) {
+                              return {
+                                id: call.id,
+                                name: call.name,
+                                response: {
+                                  ok: false,
+                                  skipped: true,
+                                  results:
+                                    currentSessionLang === "en"
+                                      ? "Web search is not needed for casual, personal, creative, or screen questions. Answer directly."
+                                      : "Recherche web inutile pour une discussion générale, personnelle, créative ou sur l'écran. Réponds directement.",
+                                },
+                              };
+                            }
                             const searchRes = await performLiveSearchSynthesis(
-                              query || pendingUserText || "",
+                              effectiveQuery,
                               currentSessionLang
                             );
                             if (searchRes.sources.length > 0) {

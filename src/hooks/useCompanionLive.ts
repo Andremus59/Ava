@@ -34,6 +34,7 @@ import {
   runClientWebSearchForDirectMode,
   shouldUseDirectGeminiClient,
 } from "../utils/apiTransport";
+import { shouldTriggerWebSearch } from "../utils/clientWebSearch";
 import {
   loadTranscripts,
   markLastExtractedMessageId,
@@ -43,11 +44,15 @@ import {
 const CLIENT_SEARCH_WEB_TOOL: FunctionDeclaration = {
   name: "search_web",
   description:
-    "Search the live web for recent news, weather, current facts, or verifiable information.",
+    "Search the live web ONLY when the user explicitly requests a web lookup or asks for weather, recent news, live sports scores, current prices/rates, or verifiable real-time facts. NEVER call this for normal conversation, personal/memory chat, creative writing, coding help, or screen questions.",
   parameters: {
     type: Type.OBJECT,
     properties: {
-      query: { type: Type.STRING, description: "Search keywords" },
+      query: {
+        type: Type.STRING,
+        description:
+          "Specific search keywords including subject, city, team, or topic",
+      },
     },
     required: ["query"],
   },
@@ -708,9 +713,31 @@ export function useCompanionLive({
                           const query = String(
                             (call.args as { query?: unknown })?.query ?? ""
                           ).trim();
+                          const effectiveQuery =
+                            query || pendingInputTextRef.current.trim();
+                          if (
+                            !shouldTriggerWebSearch(effectiveQuery, {
+                              hasScreenContext: Boolean(
+                                latestScreenFrameRef.current
+                              ),
+                            })
+                          ) {
+                            return {
+                              id: call.id,
+                              name: call.name,
+                              response: {
+                                ok: false,
+                                skipped: true,
+                                results:
+                                  languageRef.current === "en"
+                                    ? "Web search is not needed for casual, personal, creative, or screen questions. Answer directly."
+                                    : "Recherche web inutile pour une discussion générale, personnelle, créative ou sur l'écran. Réponds directement.",
+                              },
+                            };
+                          }
                           const searchRes =
                             await runClientWebSearchForDirectMode(
-                              query || pendingInputTextRef.current.trim(),
+                              effectiveQuery,
                               languageRef.current
                             );
                           if (searchRes.sources.length > 0) {
@@ -1159,7 +1186,36 @@ export function useCompanionLive({
             video: { data: freshFrame, mimeType: "image/jpeg" },
           });
         }
-        directLiveSessionRef.current.sendRealtimeInput({ text });
+        let messageForLive = text;
+        if (
+          webSearchEnabledRef.current &&
+          shouldTriggerWebSearch(text, {
+            hasScreenContext: Boolean(freshFrame),
+          })
+        ) {
+          try {
+            const searchRes = await runClientWebSearchForDirectMode(
+              text,
+              languageRef.current
+            );
+            if (searchRes.sources.length > 0) {
+              setLiveSources(searchRes.sources);
+            }
+            if (searchRes.searchEntryPoint.length > 0) {
+              setLiveSearchEntryPoint(searchRes.searchEntryPoint);
+            }
+            if (searchRes.hasResults && searchRes.contextBlock) {
+              messageForLive = `${searchRes.contextBlock}\n\n${text}`;
+            } else if (searchRes.notice) {
+              setWebSearchNotice(searchRes.notice);
+            }
+          } catch {
+            // Fall through and let live session respond normally
+          }
+        }
+        directLiveSessionRef.current?.sendRealtimeInput({
+          text: messageForLive,
+        });
         return;
       }
 

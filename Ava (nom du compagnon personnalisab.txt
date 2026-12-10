@@ -1,0 +1,27 @@
+Ava (nom du compagnon personnalisable, Clara par défaut) est un compagnon IA de bureau incarné en 3D.
+L'application associe un avatar 3D expressif synchronisé en temps réel avec l'intelligence multimodale de Gemini.
+
+🌐 Français | English (below)
+
+🇫🇷 Première version officielle — Ava v1.0.0
+Première version stable d'Ava, compagnon IA personnel de bureau pour Windows, conçu comme une interface légère en surimpression transparente.
+
+✨ Fonctionnalités incluses
+Surimpression transparente intelligente (?overlay=1) : fenêtre toujours au premier plan avec clic-à-travers automatique sur les zones vides et déplacement libre par glisser-déposer.
+Conversation écrite et vocale en direct : échanges fluides par texte ou microphone via l'API Gemini Live.
+Vision d'écran native : capture directe de l'écran principal sous Electron (desktopCapturer) pour analyser le contexte visuel en temps réel.
+Recherche web en direct : pont IPC Node.js intégré (actualités Google News RSS, Wikipedia, météo Open-Meteo) avec affichage de sources cliquables.
+Lancement autonome Windows : exécution directe sur le bureau sans console visible.
+📋 Prérequis pour l'exécution locale
+Node.js 18+ et une clé API Gemini configurée dans un fichier .env (GEMINI_API_KEY=...).
+🇬🇧 First Official Release — Ava v1.0.0
+First stable release of Ava, a personal desktop AI companion for Windows designed as a lightweight transparent overlay interface.
+
+✨ Included Features
+Smart Transparent Overlay (?overlay=1): Always-on-top window with automatic click-through on empty areas and free drag-and-drop positioning.
+Real-Time Text & Voice Conversation: Seamless interaction via text or microphone powered by the Gemini Live API.
+Native Screen Vision: Direct primary display capture through Electron (desktopCapturer) for real-time visual context analysis.
+Live Web Search Built-in Node.js IPC bridge (Google News RSS, Wikipedia, Open-Meteo weather) with clickable source links.
+Standalone Windows Launch: Runs directly on the desktop without a visible terminal window.
+📋 Local Setup Requirements
+Node.js 18+ and a Gemini API key configured in a .env file (GEMINI_API_KEY=...).

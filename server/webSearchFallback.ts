@@ -48,19 +48,107 @@ function decodeXmlEntities(raw: string): string {
 }
 
 const NEWS_INTENT_RE =
-  /\b(actualit[ée]s?|nouvelles?|news|aujourd[' ]?hui|today|r[ée]cent(?:e|es|s)?|derni[èe]r(?:e|es|s)?|latest|recent|score|match|r[ée]sultat|election|[ée]lection|prix|price|cours|bilan|2025|2026)\b/i;
+  /\b(actualit[ée]s?|nouvelles?|news|aujourd[' ]?hui|today|r[ée]cent(?:e|es|s)?|derni[èe]r(?:e|es|s)?|latest|recent|score|match|r[ée]sultat|election|[ée]lection|prix|price|cours|bilan|2025|2026|2027)\b/i;
+
+const STRONG_WEATHER_INTENT_RE =
+  /\b(m[ée]t[ée]o|weather|temp[ée]rature|forecast|pr[ée]visions?|quel\s+temps|va[- ]t[- ]il\s+pleuvoir|risque\s+de\s+pluie|climat\s+[àa])\b/i;
+
+const EXPLICIT_WEB_SEARCH_RE =
+  /\b(cherche(?:r)?\s+(?:sur\s+)?(?:internet|le\s+web|google|en\s+ligne)|recherche(?:r)?\s+(?:sur\s+)?(?:internet|le\s+web|google|en\s+ligne)|fais\s+une\s+recherche|regarde\s+(?:sur\s+)?(?:internet|le\s+web|google|en\s+ligne)|v[ée]rifie(?:r)?\s+(?:sur\s+)?(?:internet|le\s+web|google|en\s+ligne)|trouve(?:r)?\s+sur\s+(?:internet|le\s+web|google)|search\s+(?:the\s+web|online|google|for)|look\s+(?:it\s+)?up\s+online|google\s+(?:this|that|for))\b/i;
+
+const SCREEN_CONTEXT_QUERY_RE =
+  /\b(mon\s+[ée]cran|sur\s+l['’ ]?[ée]cran|[àa]\s+l['’ ]?[ée]cran|ce\s+que\s+tu\s+vois|tu\s+vois\s+(?:quoi|ça|ce)|cette\s+fen[êe]tre|cet\s+[ée]cran|capture|screenshot|my\s+screen|on\s+(?:the\s+)?screen|what\s+(?:do\s+)?you\s+see|this\s+window)\b/i;
+
+const PERSONAL_OR_CREATIVE_CHAT_RE =
+  /\b(tu\s+te\s+souviens|te\s+rappelles|tu\s+sais\s+sur\s+moi|mon\s+pr[ée]nom|parle[- ]moi\s+de\s+toi|comment\s+(?:vas[- ]tu|tu\s+vas|ça\s+va)|raconte[- ]moi\s+(?:une\s+)?(?:blague|histoire|blagues)|[ée]cris[- ]moi|invente[- ]moi|imagine|po[èe]me|chanson|r[ée]dige|traduis|traduire|mon\s+code|ce\s+code|cette\s+erreur|do\s+you\s+remember|about\s+me|tell\s+me\s+a\s+(?:joke|story)|write\s+(?:a|me)|translate|my\s+code|this\s+error)\b/i;
+
+const LIVE_NEWS_TRIGGER_RE =
+  /\b(actualit[ée]s?|actus?|derni[èe]res?\s+(?:infos?|nouvelles?)|nouvelles?\s+du\s+jour|infos?\s+du\s+jour|breaking\s+news|latest\s+news|today['’ ]?s\s+news|headlines?|r[ée]sultats?\s+(?:du|de\s+la|des)|score\s+du|qui\s+a\s+gagn[ée]|classement\s+(?:de|du|des)|[ée]lections?|date\s+de\s+sortie)\b/i;
+
+const LIVE_FINANCE_TRIGGER_RE =
+  /\b(cours\s+(?:du|de\s+l['’]|des)|prix\s+(?:du|de\s+l['’]|des)|combien\s+co[ûu]te|taux\s+de\s+change|bitcoin|ethereum|crypto(?:monnaie)?|cac\s*40|nasdaq|s&p\s*500|bourse|stock\s+price|exchange\s+rate)\b/i;
+
+const EXTERNAL_INFO_LOOKUP_RE =
+  /\b(infos?\s+(?:sur|[àa]\s+propos)|renseignements?\s+sur|horaires?\s+(?:de|du|d['’])|adresse\s+(?:de|du|d['’])|v[ée]rifie(?:r)?\s+(?:si|le|la|les|l['’]|quand|quel|qui))\b/i;
+
+const REALTIME_TEMPORAL_CUE_RE =
+  /\b(aujourd['’ ]?hui|en\s+ce\s+moment|actuellement|cette\s+semaine|ce\s+mois[- ]ci|cette\s+ann[ée]e|en\s+direct|hier\s+soir|demain|2025|2026|2027|right\s+now|currently|current|latest|today|this\s+week|this\s+month|this\s+year|yesterday|tomorrow|live)\b/i;
+
+const QUESTION_SYNTAX_RE =
+  /(?:^\s*(?:qui|quel(?:le)?s?|combien|quand|o[ùu]|est[- ]ce\s+que|dis[- ]moi|donne[- ]moi|v[ée]rifie|trouve|who|what|when|where|how\s+(?:much|many)|which|tell\s+me|check|find)\b|\?)/i;
+
+const EXTERNAL_FACT_ROLE_RE =
+  /\b(pr[ée]sident|premier\s+ministre|prime\s+minister|ministre|minister|maire|mayor|pape|pope|chancelier|chancellor|roi|king|reine|queen|pdg|ceo|horaires?|schedule|opening\s+hours|adresse|address|num[ée]ro|sortie|release\s+date|gagnant|winner|vainqueur|champion|m[ée]dailles?|d[ée]c[èe]s|match|tournoi|coupe|championnat|m[ée]t[ée]o|weather|temp[ée]rature)\b/i;
+
+const PERSONAL_CONVERSATIONAL_SUBJECT_RE =
+  /\b(tu|toi|te|ta|ton|tes|je|moi|me|ma|mon|mes|on|nous|vous|vas[- ]tu|tu\s+vas|fais[- ]tu|tu\s+fais|ma\s+journ[ée]e|ta\s+journ[ée]e|how\s+are\s+you|your\s+day)\b/i;
 
 function isCasualGreeting(rawPrompt: string): boolean {
   const normalized = rawPrompt
     .toLowerCase()
     .replace(/['’`´?!.,:;]/g, " ")
     .replace(
-      /\b(bonjour|bonsoir|salut|coucou|hey|hello|hi|yo|merci|beaucoup|thanks|thank|you|ok|okay|d accord|super|cool|genial|génial|parfait|au revoir|bye|bonne nuit|clara|ma belle|mon ami|comment|vas|tu|va|ca|ça|allez|vous|aujourd|hui|how|are|doing|today)\b/g,
+      /\b(bonjour|bonsoir|salut|coucou|hey|hello|hi|yo|merci|beaucoup|thanks|thank|you|ok|okay|d accord|super|cool|genial|génial|parfait|au revoir|bye|bonne nuit|clara|ava|ma belle|mon ami|comment|vas|tu|va|ca|ça|allez|vous|aujourd|hui|how|are|doing|today)\b/g,
       " "
     )
     .replace(/\s+/g, " ")
     .trim();
   return normalized.length === 0;
+}
+
+export function shouldTriggerWebSearch(
+  rawPrompt: string,
+  options?: { hasScreenContext?: boolean }
+): boolean {
+  const trimmed = rawPrompt.trim();
+  if (!trimmed || isCasualGreeting(trimmed)) return false;
+
+  if (EXPLICIT_WEB_SEARCH_RE.test(trimmed)) {
+    return true;
+  }
+
+  if (SCREEN_CONTEXT_QUERY_RE.test(trimmed)) {
+    return false;
+  }
+
+  if (STRONG_WEATHER_INTENT_RE.test(trimmed)) {
+    return true;
+  }
+
+  if (
+    LIVE_NEWS_TRIGGER_RE.test(trimmed) ||
+    LIVE_FINANCE_TRIGGER_RE.test(trimmed) ||
+    EXTERNAL_INFO_LOOKUP_RE.test(trimmed)
+  ) {
+    return true;
+  }
+
+  if (PERSONAL_OR_CREATIVE_CHAT_RE.test(trimmed)) {
+    return false;
+  }
+
+  if (
+    options?.hasScreenContext &&
+    /\b(code|erreur|error|bug|texte|text|image|page|fen[êe]tre|window|bouton|button|ligne|line|fichier|file)\b/i.test(
+      trimmed
+    )
+  ) {
+    return false;
+  }
+
+  if (QUESTION_SYNTAX_RE.test(trimmed)) {
+    if (EXTERNAL_FACT_ROLE_RE.test(trimmed)) {
+      return true;
+    }
+    if (
+      REALTIME_TEMPORAL_CUE_RE.test(trimmed) &&
+      !PERSONAL_CONVERSATIONAL_SUBJECT_RE.test(trimmed)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 const SEARCH_STOPWORDS = new Set([

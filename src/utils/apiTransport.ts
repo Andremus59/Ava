@@ -11,7 +11,11 @@ import type {
   VoiceName,
   WebSearchSource,
 } from "../types/companion";
-import { performClientFallbackWebSearch } from "./clientWebSearch";
+import {
+  isCasualGreeting,
+  performClientFallbackWebSearch,
+  shouldTriggerWebSearch,
+} from "./clientWebSearch";
 
 declare const process:
   | {
@@ -368,6 +372,21 @@ function formatDirectSearchUnavailableNotice(
     : `Recherche web impossible pour ce tour (${reasonPart}).${extraPart}`;
 }
 
+function looksLikeSearchRefusal(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    /ne peux pas.*(derni[èe]res|temps r[ée]el|acc[èe]s|internet|en ligne|informations r[ée]centes|actualit[ée]s|donn[ée]es en direct)/i.test(
+      lower
+    ) ||
+    /pas acc[èe]s.*(internet|web|temps r[ée]el|actualit[ée]s|informations r[ée]centes)/i.test(
+      lower
+    ) ||
+    /(cannot|can't|unable to|don't have|do not have).*(access.*internet|real-time|live web|latest news|current information|browse the web)/i.test(
+      lower
+    )
+  );
+}
+
 export async function runClientWebSearchForDirectMode(
   query: string,
   language: CompanionLanguage
@@ -379,7 +398,7 @@ export async function runClientWebSearchForDirectMode(
   notice?: string;
 }> {
   const trimmed = query.trim();
-  if (!trimmed) {
+  if (!trimmed || isCasualGreeting(trimmed)) {
     return {
       hasResults: false,
       contextBlock: "",
@@ -389,6 +408,7 @@ export async function runClientWebSearchForDirectMode(
   }
 
   let nativeReason: string | undefined;
+  const todayIso = new Date().toISOString().slice(0, 10);
 
   if (Date.now() >= clientSearchCooldownUntil) {
     try {
@@ -399,26 +419,40 @@ export async function runClientWebSearchForDirectMode(
         config: {
           systemInstruction:
             language === "en"
-              ? "Return a concise factual summary of verified web search results with current dates/figures. Do not include URLs or markdown bullets."
-              : "Retourne un résumé factuel concis des résultats web vérifiés avec dates et chiffres à jour. N'inclus pas d'URLs ni de puces markdown.",
+              ? `Today's date is ${todayIso}. Use the Google Search tool to look up the user's request and return a concise factual summary with verified dates and figures. Do not include raw URLs or markdown bullets.`
+              : `La date d'aujourd'hui est le ${todayIso}. Utilise l'outil Google Search pour rechercher la demande de l'utilisateur et retourne un résumé factuel concis avec dates et chiffres vérifiés. N'inclus pas d'URLs brutes ni de puces markdown.`,
           thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           tools: [{ googleSearch: {} }],
         },
       });
-      const gm = groundingRes.candidates?.[0]?.groundingMetadata;
+      const gm = groundingRes.candidates?.[0]?.groundingMetadata as
+        | GroundingMetadataLike
+        | undefined;
       const sources = extractClientGroundingSources(gm);
       const searchEntryPoint = extractClientSearchEntryPoint(gm);
+      const webQueries = Array.isArray(gm?.webSearchQueries)
+        ? gm.webSearchQueries.filter((q) => typeof q === "string" && q.trim())
+        : [];
       const summary = groundingRes.text?.trim() || "";
-      if (summary || sources.length > 0) {
+      const isTrulyGrounded = sources.length > 0 || webQueries.length > 0;
+
+      if (summary && isTrulyGrounded && !looksLikeSearchRefusal(summary)) {
         return {
           hasResults: true,
           contextBlock:
             language === "en"
-              ? `[LIVE GOOGLE SEARCH RESULTS]\n${summary}`
-              : `[RÉSULTATS GOOGLE WEB EN DIRECT]\n${summary}`,
+              ? `[LIVE GOOGLE SEARCH RESULTS — Date: ${todayIso}]\n${summary}`
+              : `[RÉSULTATS GOOGLE WEB EN DIRECT — Date : ${todayIso}]\n${summary}`,
           sources,
           searchEntryPoint,
         };
+      }
+
+      if (!isTrulyGrounded || looksLikeSearchRefusal(summary)) {
+        nativeReason =
+          language === "en"
+            ? "Google Search grounding returned no live sources"
+            : "Google Search n'a retourné aucune source en direct";
       }
     } catch (err) {
       const classified = classifyClientSearchFailure(err, language);
@@ -548,47 +582,42 @@ export async function directStreamChat(params: {
     };
   };
 
-  if (params.webSearchEnabled) {
-    let nativeReason: string | undefined;
-    if (Date.now() >= clientSearchCooldownUntil) {
-      try {
-        return await runPass(true);
-      } catch (err) {
-        if (params.signal.aborted) throw err;
-        const classified = classifyClientSearchFailure(err, params.language);
-        nativeReason = classified.shortReason;
-        if (classified.isGroundingQuotaOrTool) {
-          clientSearchCooldownUntil = Date.now() + CLIENT_SEARCH_COOLDOWN_MS;
-        }
-      }
-    } else {
-      nativeReason =
-        params.language === "en"
-          ? clientLastGroundingReasonEn || "quota cooldown active"
-          : clientLastGroundingReasonFr || "mise en pause quota Google Search";
-    }
-
-    const fallback = await performClientFallbackWebSearch(
+  if (
+    params.webSearchEnabled &&
+    shouldTriggerWebSearch(params.message, {
+      hasScreenContext: Boolean(params.screenImageBase64),
+    })
+  ) {
+    const searchRes = await runClientWebSearchForDirectMode(
       params.message.trim(),
       params.language
     );
-    if (fallback.hasResults) {
-      params.onSources?.(fallback.sources, []);
-      const answeredWithFallback = await runPass(false, fallback.contextBlock);
+    if (params.signal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    if (searchRes.hasResults) {
+      if (
+        searchRes.sources.length > 0 ||
+        searchRes.searchEntryPoint.length > 0
+      ) {
+        params.onSources?.(searchRes.sources, searchRes.searchEntryPoint);
+      }
+      const answered = await runPass(false, searchRes.contextBlock);
       return {
-        ...answeredWithFallback,
-        sources: fallback.sources,
+        ...answered,
+        sources: searchRes.sources,
+        searchEntryPoint: searchRes.searchEntryPoint,
       };
     }
 
-    const fallbackResult = await runPass(false);
+    const noResultDirective =
+      params.language === "en"
+        ? "[WEB SEARCH ATTEMPTED: No verified live web results were retrieved for this query. Do not invent current news, scores, prices, or live figures; answer honestly.]"
+        : "[RECHERCHE WEB EFFECTUÉE : Aucun résultat web vérifié trouvé pour cette requête. N'invente pas d'actualités, de scores, de prix ou de chiffres récents ; réponds honnêtement.]";
+    const fallbackResult = await runPass(false, noResultDirective);
     return {
       ...fallbackResult,
-      webSearchNotice: formatDirectSearchUnavailableNotice(
-        params.language,
-        nativeReason,
-        fallback.errorDetail
-      ),
+      webSearchNotice: searchRes.notice,
     };
   }
 
@@ -622,7 +651,12 @@ export async function directChatLiveTurn(params: {
   let webSearchNotice: string | undefined;
 
   // Separate web search from gemini-4-live audio turn (native Google Search + CORS client fallback)
-  if (params.webSearchEnabled) {
+  if (
+    params.webSearchEnabled &&
+    shouldTriggerWebSearch(params.message, {
+      hasScreenContext: Boolean(params.screenImageBase64),
+    })
+  ) {
     const searchRes = await runClientWebSearchForDirectMode(
       params.message.trim(),
       params.language

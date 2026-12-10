@@ -1,0 +1,2 @@
+Le problème de perte de mémoire sous Windows a été corrigé.
+Désormais, vos réglages, faits importants, résumés de sessions et échanges récents sont enregistrés automatiquement sur disque dans votre dossier utilisateur Windows (%APPDATA%, y compris à la fermeture de la fenêtre), la mémorisation des nouveaux faits s'effectue automatiquement en arrière-plan après vos conversations (sans doublons), et le mode vocal comme le mode texte conservent le fil de la discussion d'une session à l'autre.
