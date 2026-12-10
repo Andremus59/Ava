@@ -9,6 +9,7 @@ import {
 import type { TalkingHeadHandle } from "../components/TalkingHeadAvatar";
 import type {
   CompanionLanguage,
+  CompanionMemoryData,
   CompanionMood,
   CompanionState,
   SearchEntryPointChip,
@@ -39,6 +40,7 @@ import {
   loadTranscripts,
   markLastExtractedMessageId,
   mergeTranscriptLists,
+  readPersistentMemorySnapshot,
   saveTranscripts,
 } from "../utils/storage";
 
@@ -66,6 +68,7 @@ interface UseCompanionLiveOptions {
   companionName: string;
   webSearchEnabled: boolean;
   talkingHeadRef: RefObject<TalkingHeadHandle | null>;
+  onInitialMemoryLoaded?: (memory: CompanionMemoryData) => void;
 }
 
 export interface LiveSubtitleState {
@@ -130,6 +133,7 @@ export function useCompanionLive({
   companionName,
   webSearchEnabled,
   talkingHeadRef,
+  onInitialMemoryLoaded,
 }: UseCompanionLiveOptions) {
   const [isLiveConnected, setIsLiveConnected] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
@@ -252,6 +256,39 @@ export function useCompanionLive({
   useEffect(() => {
     isMicMutedRef.current = isMicMuted;
   }, [isMicMuted]);
+
+  const initialMemoryReadRef = useRef(false);
+  const onInitialMemoryLoadedRef = useRef(onInitialMemoryLoaded);
+
+  useEffect(() => {
+    onInitialMemoryLoadedRef.current = onInitialMemoryLoaded;
+  }, [onInitialMemoryLoaded]);
+
+  // Explicit persistent memory & transcript read at initial UI mount (protected against double render/StrictMode)
+  useEffect(() => {
+    if (initialMemoryReadRef.current) return;
+    initialMemoryReadRef.current = true;
+
+    const snapshot = readPersistentMemorySnapshot({
+      log: true,
+      once: true,
+      sourceLabel: "useCompanionLive:mount",
+    });
+
+    if (snapshot.transcripts.length > 0) {
+      setTranscripts((prev) => {
+        const merged = mergeTranscriptLists(prev, snapshot.transcripts);
+        const unchanged =
+          merged.length === prev.length &&
+          merged.every((item, idx) => item.id === prev[idx]?.id);
+        if (unchanged) return prev;
+        transcriptsRef.current = merged;
+        return merged;
+      });
+    }
+
+    onInitialMemoryLoadedRef.current?.(snapshot.memory);
+  }, []);
 
   useEffect(() => {
     transcriptsRef.current = transcripts;

@@ -176,6 +176,28 @@ export default function App() {
     [settings, memory]
   );
 
+  const handleInitialMemoryLoaded = useCallback(
+    (loadedMemory: CompanionMemoryData) => {
+      if (
+        loadedMemory.facts.length === 0 &&
+        loadedMemory.sessions.length === 0
+      ) {
+        return;
+      }
+      setMemory((prev) => {
+        const merged = mergeMemoryStores(loadedMemory, prev);
+        if (
+          merged.facts.length === prev.facts.length &&
+          merged.sessions.length === prev.sessions.length
+        ) {
+          return prev;
+        }
+        return merged;
+      });
+    },
+    []
+  );
+
   const {
     isLiveConnected,
     isConnecting,
@@ -217,6 +239,7 @@ export default function App() {
     companionName: settings.name,
     webSearchEnabled: settings.webSearchEnabled,
     talkingHeadRef,
+    onInitialMemoryLoaded: handleInitialMemoryLoaded,
   });
 
   // Keep latest refs so window close synchronously compiles & flushes to Electron/Server/localStorage
@@ -336,6 +359,34 @@ export default function App() {
         const serverSessions = Array.isArray(serverState.memory?.sessions)
           ? serverState.memory.sessions
           : [];
+        const serverTranscripts = Array.isArray(serverState.transcripts)
+          ? serverState.transcripts
+          : [];
+
+        console.log("[Ava Mémoire] État serveur rechargé au démarrage :", {
+          faitsCount: serverFacts.length,
+          faits: serverFacts.map((f) => ({
+            id: f.id,
+            text: f.text,
+            createdAt: f.createdAt,
+          })),
+          resumesCount: serverSessions.length,
+          resumes: serverSessions.map((s) => ({
+            id: s.id,
+            summary: s.summary,
+            createdAt: s.createdAt,
+          })),
+          transcriptionsCount: serverTranscripts.length,
+          transcriptions: serverTranscripts.map((t) => ({
+            id: t.id,
+            role: t.role,
+            text: t.text,
+            timestamp: t.timestamp,
+          })),
+          lastExtractedMessageId: serverState.lastExtractedMessageId ?? null,
+          activeSessionId: serverState.activeSessionId ?? null,
+        });
+
         if (serverFacts.length > 0 || serverSessions.length > 0) {
           setMemory((prev) =>
             mergeMemoryStores(
@@ -344,11 +395,8 @@ export default function App() {
             )
           );
         }
-        if (
-          Array.isArray(serverState.transcripts) &&
-          serverState.transcripts.length > 0
-        ) {
-          mergeLoadedTranscripts(serverState.transcripts);
+        if (serverTranscripts.length > 0) {
+          mergeLoadedTranscripts(serverTranscripts);
         }
         if (serverState.lastExtractedMessageId && !getLastExtractedMessageId()) {
           markLastExtractedMessageId(serverState.lastExtractedMessageId);

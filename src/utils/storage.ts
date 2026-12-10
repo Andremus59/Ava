@@ -593,6 +593,82 @@ export function saveTranscripts(entries: TranscriptEntry[]): void {
   saveToElectronDisk({ transcripts: capped });
 }
 
+export interface PersistentMemorySnapshot {
+  memory: CompanionMemoryData;
+  transcripts: TranscriptEntry[];
+  lastExtractedMessageId: string | null;
+  activeSessionId: string | null;
+  memoryClearedAt: string | null;
+  source: "electron+localStorage" | "localStorage";
+}
+
+let hasLoggedInitialMemoryRead = false;
+
+export function readPersistentMemorySnapshot(options?: {
+  log?: boolean;
+  once?: boolean;
+  sourceLabel?: string;
+}): PersistentMemorySnapshot {
+  const memory = loadMemory();
+  const transcripts = loadTranscripts();
+  const lastExtractedMessageId = getLastExtractedMessageId();
+  const activeSessionId = getPersistedActiveSessionId();
+  const memoryClearedAt = getMemoryClearedAt();
+  const hasElectron =
+    typeof window !== "undefined" && Boolean(window.electronAPI?.loadPersistentStateSync);
+  const source: PersistentMemorySnapshot["source"] = hasElectron
+    ? "electron+localStorage"
+    : "localStorage";
+
+  const snapshot: PersistentMemorySnapshot = {
+    memory,
+    transcripts,
+    lastExtractedMessageId,
+    activeSessionId,
+    memoryClearedAt,
+    source,
+  };
+
+  if (options?.log) {
+    const shouldSkipDuplicate = options.once !== false && hasLoggedInitialMemoryRead;
+    if (!shouldSkipDuplicate) {
+      if (options.once !== false) {
+        hasLoggedInitialMemoryRead = true;
+      }
+      console.log(
+        `[Ava Mémoire] Contenu chargé (${options.sourceLabel ?? "mount"}) :`,
+        {
+          storageSource: source,
+          faitsCount: memory.facts.length,
+          faits: memory.facts.map((f) => ({
+            id: f.id,
+            text: f.text,
+            createdAt: f.createdAt,
+          })),
+          resumesCount: memory.sessions.length,
+          resumes: memory.sessions.map((s) => ({
+            id: s.id,
+            summary: s.summary,
+            createdAt: s.createdAt,
+          })),
+          transcriptionsCount: transcripts.length,
+          transcriptions: transcripts.map((t) => ({
+            id: t.id,
+            role: t.role,
+            text: t.text,
+            timestamp: t.timestamp,
+          })),
+          lastExtractedMessageId,
+          activeSessionId,
+          memoryClearedAt,
+        }
+      );
+    }
+  }
+
+  return snapshot;
+}
+
 export function flushPersistentStateSync(state: {
   settings: CompanionSettings;
   memory: CompanionMemoryData;

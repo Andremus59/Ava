@@ -33,6 +33,8 @@ function writePersistenceStore(patch) {
   }
 }
 
+let hasLoggedStartupMemory = false;
+
 function reconcilePersistenceOnStartup() {
   try {
     const filePath = getPersistenceFilePath();
@@ -43,6 +45,57 @@ function reconcilePersistenceOnStartup() {
     }
   } catch (err) {
     console.error("Erreur réconciliation mémoire au démarrage:", err);
+  }
+}
+
+function logStartupPersistedMemory() {
+  if (hasLoggedStartupMemory) return null;
+  hasLoggedStartupMemory = true;
+  try {
+    const filePath = getPersistenceFilePath();
+    const loadedStore = readPersistenceStore();
+    const facts = Array.isArray(loadedStore?.memory?.facts)
+      ? loadedStore.memory.facts
+      : [];
+    const sessions = Array.isArray(loadedStore?.memory?.sessions)
+      ? loadedStore.memory.sessions
+      : [];
+    const transcripts = Array.isArray(loadedStore?.transcripts)
+      ? loadedStore.transcripts
+      : [];
+
+    console.log("[Ava Electron] Mémoire persistante lue au démarrage :", {
+      fichier: filePath,
+      faitsCount: facts.length,
+      faits: facts.map((f) => ({
+        id: f.id,
+        text: f.text,
+        createdAt: f.createdAt,
+      })),
+      resumesCount: sessions.length,
+      resumes: sessions.map((s) => ({
+        id: s.id,
+        summary: s.summary,
+        createdAt: s.createdAt,
+      })),
+      transcriptionsCount: transcripts.length,
+      transcriptions: transcripts.map((t) => ({
+        id: t.id,
+        role: t.role,
+        text: t.text,
+        timestamp: t.timestamp,
+      })),
+      lastExtractedMessageId: loadedStore?.lastExtractedMessageId ?? null,
+      activeSessionId: loadedStore?.activeSessionId ?? null,
+      updatedAt: loadedStore?.updatedAt ?? null,
+    });
+    return loadedStore;
+  } catch (err) {
+    console.error(
+      "[Ava Electron] Erreur lecture mémoire persistante au démarrage :",
+      err
+    );
+    return null;
   }
 }
 
@@ -747,6 +800,7 @@ ipcMain.handle("search-web", async (_event, rawPrompt, language = "fr") => {
 
 app.whenReady().then(() => {
   reconcilePersistenceOnStartup();
+  logStartupPersistedMemory();
   createWindow();
 
   app.on("activate", () => {
