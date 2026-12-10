@@ -1,0 +1,2 @@
+Le problème de recherche web a été corrigé.
+Vérification réelle des sources avant d'accepter une réponse, refonte du moteur Node.js Windows avec météo Open-Meteo fiabilisée, grands titres Google News + Bing News RSS avec résumés, ajout de la date du jour et pré-recherche pour les questions texte pendant un appel.
