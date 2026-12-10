@@ -51,6 +51,8 @@ const LEGACY_SETTINGS_STORAGE_KEY = "aura_companion_settings_v1";
 const MEMORY_STORAGE_KEY = "aura_companion_memory_v1";
 const TRANSCRIPTS_STORAGE_KEY = "aura_companion_transcripts_v1";
 const LAST_EXTRACTED_MSG_KEY = "aura_last_extracted_msg_id_v1";
+const ACTIVE_SESSION_ID_KEY = "aura_active_session_id_v1";
+const MEMORY_CLEARED_AT_KEY = "aura_memory_cleared_at_v1";
 const MAX_PERSISTED_TRANSCRIPTS = 40;
 const MAX_PERSISTED_FACTS = 60;
 const MAX_PERSISTED_SESSIONS = 30;
@@ -434,9 +436,52 @@ function normalizeMemoryData(
   return { facts, sessions };
 }
 
+export function mergeMemoryStores(
+  primary: CompanionMemoryData,
+  secondary: CompanionMemoryData
+): CompanionMemoryData {
+  const seenFacts = new Set<string>();
+  const facts: CompanionMemoryData["facts"] = [];
+  for (const f of [...primary.facts, ...secondary.facts]) {
+    const norm = normalizeFactForDedup(f.text);
+    if (!norm || seenFacts.has(norm)) continue;
+    seenFacts.add(norm);
+    facts.push(f);
+  }
+
+  const seenSessions = new Set<string>();
+  const sessions: CompanionMemoryData["sessions"] = [];
+  for (const s of [...primary.sessions, ...secondary.sessions]) {
+    const norm = normalizeFactForDedup(s.summary);
+    if (!norm || seenSessions.has(norm)) continue;
+    seenSessions.add(norm);
+    sessions.push(s);
+  }
+
+  return {
+    facts: facts.slice(0, MAX_PERSISTED_FACTS),
+    sessions: sessions.slice(0, MAX_PERSISTED_SESSIONS),
+  };
+}
+
+export function mergeTranscriptLists(
+  primary: TranscriptEntry[],
+  secondary: TranscriptEntry[]
+): TranscriptEntry[] {
+  const byId = new Map<string, TranscriptEntry>();
+  for (const item of [...secondary, ...primary]) {
+    if (!item || !item.id || !item.text?.trim()) continue;
+    byId.set(item.id, item);
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => a.timestamp - b.timestamp)
+    .slice(-MAX_PERSISTED_TRANSCRIPTS);
+}
+
 export function loadMemory(): CompanionMemoryData {
   try {
-    const electronMemory = normalizeMemoryData(readElectronStoreSync()?.memory);
+    const electronStore = readElectronStoreSync();
+    const electronMemory = normalizeMemoryData(electronStore?.memory);
     const rawLocal = localStorage.getItem(MEMORY_STORAGE_KEY);
     const localMemory = rawLocal
       ? normalizeMemoryData(JSON.parse(rawLocal) as Partial<CompanionMemoryData>)
@@ -447,7 +492,22 @@ export function loadMemory(): CompanionMemoryData {
     const localHasData =
       localMemory.facts.length > 0 || localMemory.sessions.length > 0;
 
+    if (electronHasData && localHasData) {
+      const merged = mergeMemoryStores(electronMemory, localMemory);
+      if (
+        merged.facts.length !== electronMemory.facts.length ||
+        merged.sessions.length !== electronMemory.sessions.length
+      ) {
+        saveToElectronDisk({ memory: merged });
+      }
+      return merged;
+    }
     if (electronHasData) {
+      try {
+        localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(electronMemory));
+      } catch {
+        // Ignore quota error
+      }
       return electronMemory;
     }
     if (localHasData) {
@@ -495,11 +555,29 @@ export function loadTranscripts(): TranscriptEntry[] {
       ? normalizeTranscriptList(JSON.parse(rawLocal))
       : [];
 
-    if (electronTranscripts.length >= localTranscripts.length) {
+    if (electronTranscripts.length > 0 && localTranscripts.length > 0) {
+      const merged = mergeTranscriptLists(electronTranscripts, localTranscripts);
+      if (merged.length > electronTranscripts.length) {
+        saveToElectronDisk({ transcripts: merged });
+      }
+      return merged;
+    }
+    if (electronTranscripts.length > 0) {
+      try {
+        localStorage.setItem(
+          TRANSCRIPTS_STORAGE_KEY,
+          JSON.stringify(electronTranscripts)
+        );
+      } catch {
+        // Ignore
+      }
       return electronTranscripts;
     }
-    saveToElectronDisk({ transcripts: localTranscripts });
-    return localTranscripts;
+    if (localTranscripts.length > 0) {
+      saveToElectronDisk({ transcripts: localTranscripts });
+      return localTranscripts;
+    }
+    return [];
   } catch {
     return [];
   }
@@ -519,6 +597,9 @@ export function flushPersistentStateSync(state: {
   settings: CompanionSettings;
   memory: CompanionMemoryData;
   transcripts: TranscriptEntry[];
+  lastExtractedMessageId?: string | null;
+  activeSessionId?: string | null;
+  memoryClearedAt?: string | null;
 }): void {
   const cappedTranscripts = normalizeTranscriptList(state.transcripts);
   try {
@@ -528,6 +609,30 @@ export function flushPersistentStateSync(state: {
       TRANSCRIPTS_STORAGE_KEY,
       JSON.stringify(cappedTranscripts)
     );
+    if (state.lastExtractedMessageId !== undefined) {
+      if (state.lastExtractedMessageId) {
+        localStorage.setItem(
+          LAST_EXTRACTED_MSG_KEY,
+          state.lastExtractedMessageId
+        );
+      } else {
+        localStorage.removeItem(LAST_EXTRACTED_MSG_KEY);
+      }
+    }
+    if (state.activeSessionId !== undefined) {
+      if (state.activeSessionId) {
+        localStorage.setItem(ACTIVE_SESSION_ID_KEY, state.activeSessionId);
+      } else {
+        localStorage.removeItem(ACTIVE_SESSION_ID_KEY);
+      }
+    }
+    if (state.memoryClearedAt !== undefined) {
+      if (state.memoryClearedAt) {
+        localStorage.setItem(MEMORY_CLEARED_AT_KEY, state.memoryClearedAt);
+      } else {
+        localStorage.removeItem(MEMORY_CLEARED_AT_KEY);
+      }
+    }
   } catch {
     // Ignore storage quota errors
   }
@@ -537,6 +642,15 @@ export function flushPersistentStateSync(state: {
         settings: state.settings,
         memory: state.memory,
         transcripts: cappedTranscripts,
+        ...(state.lastExtractedMessageId !== undefined
+          ? { lastExtractedMessageId: state.lastExtractedMessageId }
+          : {}),
+        ...(state.activeSessionId !== undefined
+          ? { activeSessionId: state.activeSessionId }
+          : {}),
+        ...(state.memoryClearedAt !== undefined
+          ? { memoryClearedAt: state.memoryClearedAt }
+          : {}),
         updatedAt: new Date().toISOString(),
       });
     }
@@ -547,6 +661,8 @@ export function flushPersistentStateSync(state: {
 
 export function getLastExtractedMessageId(): string | null {
   try {
+    const electronVal = readElectronStoreSync()?.lastExtractedMessageId;
+    if (typeof electronVal === "string" && electronVal) return electronVal;
     return localStorage.getItem(LAST_EXTRACTED_MSG_KEY);
   } catch {
     return null;
@@ -563,6 +679,53 @@ export function markLastExtractedMessageId(id: string | null): void {
   } catch {
     // Ignore
   }
+  saveToElectronDisk({ lastExtractedMessageId: id });
+}
+
+export function getPersistedActiveSessionId(): string | null {
+  try {
+    const electronVal = readElectronStoreSync()?.activeSessionId;
+    if (typeof electronVal === "string" && electronVal) return electronVal;
+    return localStorage.getItem(ACTIVE_SESSION_ID_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setPersistedActiveSessionId(id: string | null): void {
+  try {
+    if (id) {
+      localStorage.setItem(ACTIVE_SESSION_ID_KEY, id);
+    } else {
+      localStorage.removeItem(ACTIVE_SESSION_ID_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+  saveToElectronDisk({ activeSessionId: id });
+}
+
+export function getMemoryClearedAt(): string | null {
+  try {
+    const electronVal = readElectronStoreSync()?.memoryClearedAt;
+    if (typeof electronVal === "string" && electronVal) return electronVal;
+    return localStorage.getItem(MEMORY_CLEARED_AT_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setMemoryClearedAt(iso: string | null): void {
+  try {
+    if (iso) {
+      localStorage.setItem(MEMORY_CLEARED_AT_KEY, iso);
+    } else {
+      localStorage.removeItem(MEMORY_CLEARED_AT_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+  saveToElectronDisk({ memoryClearedAt: iso });
 }
 
 function normalizeFactForDedup(text: string): string {

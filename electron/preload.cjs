@@ -25,4 +25,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getLocalGeminiApiKeySync: () => {
     return ipcRenderer.sendSync("env:get-local-gemini-key-sync");
   },
+  onPrepareClose: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on("session:prepare-close", handler);
+    return () => ipcRenderer.removeListener("session:prepare-close", handler);
+  },
+  sendCloseSnapshot: (snapshot) => {
+    ipcRenderer.send("session:close-snapshot", snapshot);
+  },
 });

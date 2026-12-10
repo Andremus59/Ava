@@ -105,6 +105,9 @@ export interface ElectronPersistentStore {
   settings?: Partial<CompanionSettings>;
   memory?: CompanionMemoryData;
   transcripts?: TranscriptEntry[];
+  lastExtractedMessageId?: string | null;
+  activeSessionId?: string | null;
+  memoryClearedAt?: string | null;
   updatedAt?: string;
 }
 
@@ -128,6 +131,8 @@ export interface ElectronAPI {
   savePersistentState?: (patch: ElectronPersistentStore) => void;
   savePersistentStateSync?: (patch: ElectronPersistentStore) => boolean;
   getLocalGeminiApiKeySync?: () => string;
+  onPrepareClose?: (callback: () => void) => () => void;
+  sendCloseSnapshot?: (snapshot: ElectronPersistentStore) => void;
 }
 
 declare global {

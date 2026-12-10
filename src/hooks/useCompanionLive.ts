@@ -38,6 +38,7 @@ import { shouldTriggerWebSearch } from "../utils/clientWebSearch";
 import {
   loadTranscripts,
   markLastExtractedMessageId,
+  mergeTranscriptLists,
   saveTranscripts,
 } from "../utils/storage";
 
@@ -320,6 +321,52 @@ export function useCompanionLive({
       pendingOutputRawRef.current = "";
     }
   }, [appendTranscript]);
+
+  // Synchronous flush returning the up-to-date transcript snapshot for session-end compilation
+  const flushPendingTranscriptsSync = useCallback((): TranscriptEntry[] => {
+    const additions: TranscriptEntry[] = [];
+    const now = Date.now();
+    const rawIn = pendingInputTextRef.current.trim();
+    if (rawIn) {
+      pendingInputTextRef.current = "";
+      additions.push({
+        id: `${now}-${Math.random().toString(36).slice(2, 7)}`,
+        role: "user",
+        text: rawIn,
+        timestamp: now,
+      });
+    }
+    const rawOut = pendingOutputRawRef.current.trim();
+    if (rawOut) {
+      pendingOutputRawRef.current = "";
+      const cleanedOut = parseAndStripEmotionTags(rawOut).cleanText;
+      if (cleanedOut) {
+        additions.push({
+          id: `${now + 1}-${Math.random().toString(36).slice(2, 7)}`,
+          role: "companion",
+          text: cleanedOut,
+          timestamp: now + 1,
+        });
+      }
+    }
+    if (additions.length === 0) {
+      return transcriptsRef.current;
+    }
+    const updated = [...transcriptsRef.current, ...additions].slice(-40);
+    transcriptsRef.current = updated;
+    setTranscripts(updated);
+    saveTranscripts(updated);
+    return updated;
+  }, []);
+
+  const mergeLoadedTranscripts = useCallback((loaded: TranscriptEntry[]) => {
+    if (!Array.isArray(loaded) || loaded.length === 0) return;
+    setTranscripts((prev) => {
+      const merged = mergeTranscriptLists(prev, loaded);
+      transcriptsRef.current = merged;
+      return merged;
+    });
+  }, []);
 
   // Throttled loop syncing state & audio level across TalkingHead, fallback player, and mic
   useEffect(() => {
@@ -1812,6 +1859,8 @@ export function useCompanionLive({
     toggleScreenShare,
     stopScreenShare,
     clearTranscripts,
+    flushPendingTranscriptsSync,
+    mergeLoadedTranscripts,
     speakTextReplies,
     toggleSpeakTextReplies,
     handleHeadSpeechStateChange,

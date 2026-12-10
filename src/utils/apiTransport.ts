@@ -923,10 +923,10 @@ export async function directExtractMemory(params: {
     : `Analyse cet échange entre l'utilisateur et ${params.companionName}.\nFaits déjà connus :\n${params.existingFacts.join("\n") || "(aucun)"}\n\nÉchange :\n${dialogue}\n\nExtrais uniquement les NOUVEAUX faits durables et un résumé en une phrase (en français).`;
 
   const response = await ai.models.generateContent({
-    model: "gemini-3.1-flash-lite",
+    model: "gemini-4-hydrogen",
     contents: prompt,
     config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
@@ -990,4 +990,82 @@ export async function extractMemoryFromTranscript(params: {
     newFacts: Array.isArray(data.newFacts) ? data.newFacts : [],
     sessionSummary: typeof data.sessionSummary === "string" ? data.sessionSummary : "",
   };
+}
+
+export async function fetchServerMemoryState(): Promise<{
+  memory?: {
+    facts?: Array<{ id: string; text: string; createdAt: string }>;
+    sessions?: Array<{ id: string; summary: string; createdAt: string }>;
+  };
+  transcripts?: Array<{
+    id: string;
+    role: "user" | "companion";
+    text: string;
+    timestamp: number;
+  }>;
+  lastExtractedMessageId?: string | null;
+  activeSessionId?: string | null;
+  memoryClearedAt?: string | null;
+  updatedAt?: string;
+} | null> {
+  if (shouldUseDirectGeminiClient()) return null;
+  try {
+    const res = await fetch(buildApiUrl("/api/memory/state"), {
+      method: "GET",
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function syncServerMemoryState(params: {
+  memory?: unknown;
+  transcripts?: unknown;
+  lastExtractedMessageId?: string | null;
+  activeSessionId?: string | null;
+  memoryClearedAt?: string | null;
+  replace?: boolean;
+  keepalive?: boolean;
+}): Promise<void> {
+  if (shouldUseDirectGeminiClient()) return;
+  try {
+    await fetch(buildApiUrl("/api/memory/state"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      keepalive: Boolean(params.keepalive),
+      body: JSON.stringify(params),
+    });
+  } catch {
+    // Non-fatal background sync error
+  }
+}
+
+export function beaconCompileServerSession(params: {
+  transcripts: unknown;
+  memory: unknown;
+  lastExtractedMessageId: string | null;
+  activeSessionId: string | null;
+  companionName: string;
+  language: CompanionLanguage;
+}): void {
+  if (shouldUseDirectGeminiClient()) return;
+  try {
+    const url = buildApiUrl("/api/memory/compile-session");
+    const payload = JSON.stringify(params);
+    if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+      const ok = navigator.sendBeacon(url, payload);
+      if (ok) return;
+    }
+    void fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      keepalive: true,
+      body: payload,
+    });
+  } catch {
+    // Ignore unload errors
+  }
 }

@@ -17,6 +17,11 @@ import {
   shouldTriggerWebSearch,
   type WebSearchSource,
 } from "./server/webSearchFallback.ts";
+import {
+  compileAndSaveServerSession,
+  loadAndReconcileServerMemoryState,
+  saveServerMemoryState,
+} from "./server/sessionMemoryStore.ts";
 
 let searchGroundingCooldownUntil = 0;
 const SEARCH_COOLDOWN_MS = 60_000;
@@ -809,33 +814,38 @@ ${formattedDialogue}
 
 Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (préférences, projets en cours, prénom, habitudes, contexte professionnel ou personnel) qui ne sont pas déjà dans les faits connus, ainsi qu'un bref résumé de session en une phrase (en français).`;
 
-      const response = await ai.models.generateContent({
-        model: "gemini-3.1-flash-lite",
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              newFacts: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: isEn
-                  ? "List of new important, durable facts about the user."
-                  : "Liste de nouveaux faits importants et durables sur l'utilisateur.",
-              },
-              sessionSummary: {
-                type: Type.STRING,
-                description: isEn
-                  ? "Concise 1 to 2 sentence summary of what was discussed in this session."
-                  : "Résumé concis en 1 à 2 phrases de ce qui a été abordé durant la session.",
+      const response = await withRetry(
+        () =>
+          ai.models.generateContent({
+            model: "gemini-4-hydrogen",
+            contents: prompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  newFacts: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                    description: isEn
+                      ? "List of new important, durable facts about the user."
+                      : "Liste de nouveaux faits importants et durables sur l'utilisateur.",
+                  },
+                  sessionSummary: {
+                    type: Type.STRING,
+                    description: isEn
+                      ? "Concise 1 to 2 sentence summary of what was discussed in this session."
+                      : "Résumé concis en 1 à 2 phrases de ce qui a été abordé durant la session.",
+                  },
+                },
+                required: ["newFacts", "sessionSummary"],
               },
             },
-            required: ["newFacts", "sessionSummary"],
-          },
-        },
-      });
+          }),
+        2,
+        450
+      );
 
       const parsed = JSON.parse((response.text ?? "{}").trim()) as {
         newFacts?: string[];
@@ -854,6 +864,87 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
       });
     }
   });
+
+  // Reload persisted memory & transcripts on startup (with auto-recovery compilation)
+  app.get("/api/memory/state", (_req, res) => {
+    try {
+      const state = loadAndReconcileServerMemoryState();
+      res.json(state);
+    } catch (err) {
+      const msg = extractErrorText(err) || "Failed to load persisted memory state.";
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Save current memory & transcripts snapshot to disk
+  app.post("/api/memory/state", (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        memory?: unknown;
+        transcripts?: unknown;
+        lastExtractedMessageId?: string | null;
+        activeSessionId?: string | null;
+        memoryClearedAt?: string | null;
+        replace?: boolean;
+      };
+      const saved = saveServerMemoryState(body);
+      res.json({ ok: true, state: saved });
+    } catch (err) {
+      const msg = extractErrorText(err) || "Failed to save memory state.";
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // End-of-session compiler & persistence endpoint (supports sendBeacon text/plain & JSON)
+  app.post(
+    "/api/memory/compile-session",
+    express.text({ type: "text/plain", limit: "4mb" }),
+    async (req, res) => {
+      try {
+        const rawBody =
+          typeof req.body === "string"
+            ? (JSON.parse(req.body || "{}") as Record<string, unknown>)
+            : ((req.body ?? {}) as Record<string, unknown>);
+
+        let aiClient: GoogleGenAI | null = null;
+        try {
+          aiClient = getAiClient();
+        } catch {
+          aiClient = null;
+        }
+
+        const compiled = await compileAndSaveServerSession({
+          ai: aiClient,
+          transcripts: rawBody.transcripts,
+          memory: rawBody.memory,
+          lastExtractedMessageId:
+            typeof rawBody.lastExtractedMessageId === "string"
+              ? rawBody.lastExtractedMessageId
+              : null,
+          activeSessionId:
+            typeof rawBody.activeSessionId === "string"
+              ? rawBody.activeSessionId
+              : null,
+          companionName:
+            typeof rawBody.companionName === "string"
+              ? rawBody.companionName
+              : "Clara",
+          language: rawBody.language === "en" ? "en" : "fr",
+        });
+
+        res.json({
+          ok: true,
+          ...compiled,
+        });
+      } catch (err) {
+        const classified = classifyGeminiError(err);
+        res.status(classified.status).json({
+          code: classified.code,
+          error: classified.message,
+        });
+      }
+    }
+  );
 
   // Expressive neural voice chat endpoint powered by Gemini Live (gemini-4-live)
   app.post("/api/chat-live", async (req, res) => {

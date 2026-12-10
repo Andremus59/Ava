@@ -76,6 +76,7 @@ interface SettingsDrawerProps {
   onResetShapeKeyOverrides: () => void;
   systemInstructionPreview: string;
   transcripts: TranscriptEntry[];
+  onClearMemory?: () => void;
   onResetAll: () => Promise<void>;
   isLiveConnected: boolean;
   onPreviewVoice: (voice: VoiceName) => void;
@@ -190,6 +191,7 @@ export function SettingsDrawer({
   onResetShapeKeyOverrides,
   systemInstructionPreview,
   transcripts,
+  onClearMemory,
   onResetAll,
   isLiveConnected,
   onPreviewVoice,
@@ -2002,10 +2004,14 @@ export function SettingsDrawer({
                         type="button"
                         onClick={async () => {
                           if (confirmResetTarget === "memory") {
-                            onUpdateMemory(() => ({
-                              facts: [],
-                              sessions: [],
-                            }));
+                            if (onClearMemory) {
+                              onClearMemory();
+                            } else {
+                              onUpdateMemory(() => ({
+                                facts: [],
+                                sessions: [],
+                              }));
+                            }
                           } else {
                             await onResetAll();
                           }

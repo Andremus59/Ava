@@ -2,6 +2,13 @@ const { app, BrowserWindow, desktopCapturer, ipcMain, session } = require("elect
 const fs = require("fs");
 const path = require("path");
 
+const {
+  safeReadJsonWithBackup,
+  safeAtomicWriteJson,
+  compileSessionExchangesWithGemini,
+  reconcilePersistenceStore,
+} = require("./sessionCompiler.cjs");
+
 let mainWindow = null;
 
 function getPersistenceFilePath() {
@@ -10,32 +17,32 @@ function getPersistenceFilePath() {
 }
 
 function readPersistenceStore() {
-  try {
-    const filePath = getPersistenceFilePath();
-    if (!fs.existsSync(filePath)) return {};
-    const raw = fs.readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch (err) {
-    console.error("Erreur lecture mémoire Electron:", err);
-    return {};
-  }
+  return safeReadJsonWithBackup(getPersistenceFilePath());
 }
 
 function writePersistenceStore(patch) {
   try {
     if (!patch || typeof patch !== "object") return false;
     const filePath = getPersistenceFilePath();
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const current = readPersistenceStore();
     const merged = { ...current, ...patch };
-    const tmpPath = `${filePath}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(merged, null, 2), "utf8");
-    fs.renameSync(tmpPath, filePath);
-    return true;
+    return safeAtomicWriteJson(filePath, merged);
   } catch (err) {
     console.error("Erreur écriture mémoire Electron:", err);
     return false;
+  }
+}
+
+function reconcilePersistenceOnStartup() {
+  try {
+    const filePath = getPersistenceFilePath();
+    const current = readPersistenceStore();
+    const reconciled = reconcilePersistenceStore(current);
+    if (reconciled.changed) {
+      safeAtomicWriteJson(filePath, reconciled.store);
+    }
+  } catch (err) {
+    console.error("Erreur réconciliation mémoire au démarrage:", err);
   }
 }
 
@@ -127,6 +134,97 @@ function createWindow() {
 
   // Clic-à-travers par défaut au démarrage (forward: true détecte le survol)
   mainWindow.setIgnoreMouseEvents(true, { forward: true });
+
+  // Compile et sauvegarde automatiquement les échanges non compilés à la fermeture
+  let isClosingSafely = false;
+  let closeInFlight = false;
+  mainWindow.on("close", (event) => {
+    if (isClosingSafely) return;
+    event.preventDefault();
+    if (closeInFlight) return;
+    closeInFlight = true;
+
+    const targetWin = mainWindow;
+    let snapshotResolved = false;
+
+    const finalizeAndClose = async (snapshot) => {
+      try {
+        const current = readPersistenceStore();
+        const merged =
+          snapshot && typeof snapshot === "object"
+            ? { ...current, ...snapshot }
+            : current;
+
+        const settings =
+          merged.settings && typeof merged.settings === "object"
+            ? merged.settings
+            : {};
+        const compiled = await compileSessionExchangesWithGemini({
+          apiKey: readLocalEnvGeminiKey(),
+          transcripts: merged.transcripts || [],
+          existingMemory: merged.memory || { facts: [], sessions: [] },
+          lastExtractedMessageId: merged.lastExtractedMessageId || null,
+          companionName: settings.name || "Clara",
+          language: settings.language === "en" ? "en" : "fr",
+          updateSessionId: merged.activeSessionId || null,
+          timeoutMs: 2200,
+        });
+
+        safeAtomicWriteJson(getPersistenceFilePath(), {
+          ...merged,
+          memory: compiled.memory,
+          transcripts: compiled.transcripts,
+          lastExtractedMessageId: compiled.lastExtractedMessageId,
+          activeSessionId: compiled.sessionId || merged.activeSessionId || null,
+          updatedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        console.error("Erreur compilation mémoire à la fermeture:", err);
+      } finally {
+        isClosingSafely = true;
+        if (targetWin && !targetWin.isDestroyed()) {
+          targetWin.close();
+        }
+      }
+    };
+
+    const snapshotTimeout = setTimeout(() => {
+      if (snapshotResolved) return;
+      snapshotResolved = true;
+      ipcMain.removeListener("session:close-snapshot", onSnapshot);
+      void finalizeAndClose(null);
+    }, 900);
+
+    const onSnapshot = (_ipcEvent, payload) => {
+      if (snapshotResolved) return;
+      snapshotResolved = true;
+      clearTimeout(snapshotTimeout);
+      ipcMain.removeListener("session:close-snapshot", onSnapshot);
+      void finalizeAndClose(payload);
+    };
+
+    ipcMain.on("session:close-snapshot", onSnapshot);
+
+    try {
+      if (
+        targetWin &&
+        !targetWin.isDestroyed() &&
+        !targetWin.webContents.isDestroyed()
+      ) {
+        targetWin.webContents.send("session:prepare-close");
+      } else {
+        clearTimeout(snapshotTimeout);
+        snapshotResolved = true;
+        ipcMain.removeListener("session:close-snapshot", onSnapshot);
+        void finalizeAndClose(null);
+      }
+    } catch {
+      clearTimeout(snapshotTimeout);
+      snapshotResolved = true;
+      ipcMain.removeListener("session:close-snapshot", onSnapshot);
+      void finalizeAndClose(null);
+    }
+  });
 
   // Charge l'interface compilée avec ?overlay=1
   mainWindow.loadFile(path.join(__dirname, "../dist/index.html"), {
@@ -648,6 +746,7 @@ ipcMain.handle("search-web", async (_event, rawPrompt, language = "fr") => {
 });
 
 app.whenReady().then(() => {
+  reconcilePersistenceOnStartup();
   createWindow();
 
   app.on("activate", () => {

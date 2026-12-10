@@ -19,7 +19,16 @@ import type {
 import { resolveCompanionMood } from "./utils/emotionParser";
 import { UI_COPY } from "./utils/i18n";
 import type { ShapeKeyInspectionResult } from "./utils/shapeKeyMapper";
-import { extractMemoryFromTranscript } from "./utils/apiTransport";
+import {
+  beaconCompileServerSession,
+  extractMemoryFromTranscript,
+  fetchServerMemoryState,
+  syncServerMemoryState,
+} from "./utils/apiTransport";
+import {
+  compileSessionLocally,
+  getUnextractedTranscripts,
+} from "./utils/sessionCompiler";
 import {
   AVATURN_PRESET_MODEL,
   DEFAULT_CUSTOM_INSTRUCTIONS_EN,
@@ -33,6 +42,8 @@ import {
   flushPersistentStateSync,
   getDefaultVoiceForLanguage,
   getLastExtractedMessageId,
+  getMemoryClearedAt,
+  getPersistedActiveSessionId,
   isEnglishVoice,
   isFrenchVoice,
   loadLocalGlbModels,
@@ -40,9 +51,12 @@ import {
   loadSettings,
   markLastExtractedMessageId,
   mergeExtractedMemory,
+  mergeMemoryStores,
   saveLocalGlbModel,
   saveMemory,
   saveSettings,
+  setMemoryClearedAt,
+  setPersistedActiveSessionId,
 } from "./utils/storage";
 
 const BACKDROP_STYLES: Record<BackdropMode, string> = {
@@ -190,6 +204,8 @@ export default function App() {
     toggleScreenShare,
     stopScreenShare,
     clearTranscripts,
+    flushPendingTranscriptsSync,
+    mergeLoadedTranscripts,
     speakTextReplies,
     toggleSpeakTextReplies,
     handleHeadSpeechStateChange,
@@ -203,10 +219,16 @@ export default function App() {
     talkingHeadRef,
   });
 
-  // Keep latest refs so window close synchronously flushes to Electron disk (%APPDATA%)
+  // Keep latest refs so window close synchronously compiles & flushes to Electron/Server/localStorage
   const latestSettingsRef = useRef(settings);
   const latestMemoryRef = useRef(memory);
   const latestTranscriptsRef = useRef(transcripts);
+  const activeAutoSessionIdRef = useRef<string | null>(
+    getPersistedActiveSessionId()
+  );
+  const serverHydratedRef = useRef(false);
+  const serverSyncTimerRef = useRef<number | null>(null);
+  const startupCheckedRef = useRef(false);
 
   useEffect(() => {
     latestSettingsRef.current = settings;
@@ -220,25 +242,232 @@ export default function App() {
     latestTranscriptsRef.current = transcripts;
   }, [transcripts]);
 
+  // Compile any unextracted session exchanges synchronously + flush state on close/background
+  const compileAndFlushSessionSnapshot = useCallback(
+    (options?: { compileLocally?: boolean }) => {
+      const currentTranscripts = flushPendingTranscriptsSync();
+      latestTranscriptsRef.current = currentTranscripts;
+
+      const lastId = getLastExtractedMessageId();
+      let nextMemory = latestMemoryRef.current;
+      let nextLastId = lastId;
+      let nextSessionId = activeAutoSessionIdRef.current;
+
+      if (options?.compileLocally !== false) {
+        const compiled = compileSessionLocally({
+          transcripts: currentTranscripts,
+          memory: latestMemoryRef.current,
+          lastExtractedMessageId: lastId,
+          companionName: latestSettingsRef.current.name,
+          language: latestSettingsRef.current.language,
+          activeSessionId: activeAutoSessionIdRef.current,
+        });
+        if (compiled.compiledCount > 0) {
+          nextMemory = compiled.memory;
+          nextLastId = compiled.lastExtractedMessageId;
+          nextSessionId = compiled.activeSessionId;
+          latestMemoryRef.current = nextMemory;
+          activeAutoSessionIdRef.current = nextSessionId;
+          setMemory(nextMemory);
+          setMemoryClearedAt(null);
+          markLastExtractedMessageId(nextLastId);
+          setPersistedActiveSessionId(nextSessionId);
+        }
+      }
+
+      const clearedAt = getMemoryClearedAt();
+      flushPersistentStateSync({
+        settings: latestSettingsRef.current,
+        memory: nextMemory,
+        transcripts: currentTranscripts,
+        lastExtractedMessageId: nextLastId,
+        activeSessionId: nextSessionId,
+        memoryClearedAt: clearedAt,
+      });
+
+      return {
+        settings: latestSettingsRef.current,
+        memory: nextMemory,
+        transcripts: currentTranscripts,
+        lastExtractedMessageId: nextLastId,
+        activeSessionId: nextSessionId,
+        memoryClearedAt: clearedAt,
+      };
+    },
+    [flushPendingTranscriptsSync]
+  );
+
+  // Startup reload & recovery: compile leftover unextracted turns and hydrate from Express disk store
   useEffect(() => {
-    const handleFlushOnClose = () => {
+    if (startupCheckedRef.current) return;
+    startupCheckedRef.current = true;
+
+    const leftover = getUnextractedTranscripts(
+      latestTranscriptsRef.current,
+      getLastExtractedMessageId()
+    );
+    if (leftover.length > 0) {
+      compileAndFlushSessionSnapshot({ compileLocally: true });
+    }
+
+    let active = true;
+    void fetchServerMemoryState()
+      .then((serverState) => {
+        if (!active || !serverState) return;
+        const localClearedAt = getMemoryClearedAt();
+        const localClearedTs = localClearedAt ? Date.parse(localClearedAt) : 0;
+        const serverClearedTs = serverState.memoryClearedAt
+          ? Date.parse(serverState.memoryClearedAt)
+          : 0;
+        const serverUpdatedTs = serverState.updatedAt
+          ? Date.parse(serverState.updatedAt)
+          : 0;
+
+        if (localClearedTs > 0 && localClearedTs >= serverUpdatedTs) {
+          return;
+        }
+        if (serverClearedTs > 0 && serverClearedTs >= serverUpdatedTs) {
+          return;
+        }
+
+        const serverFacts = Array.isArray(serverState.memory?.facts)
+          ? serverState.memory.facts
+          : [];
+        const serverSessions = Array.isArray(serverState.memory?.sessions)
+          ? serverState.memory.sessions
+          : [];
+        if (serverFacts.length > 0 || serverSessions.length > 0) {
+          setMemory((prev) =>
+            mergeMemoryStores(
+              { facts: serverFacts, sessions: serverSessions },
+              prev
+            )
+          );
+        }
+        if (
+          Array.isArray(serverState.transcripts) &&
+          serverState.transcripts.length > 0
+        ) {
+          mergeLoadedTranscripts(serverState.transcripts);
+        }
+        if (serverState.lastExtractedMessageId && !getLastExtractedMessageId()) {
+          markLastExtractedMessageId(serverState.lastExtractedMessageId);
+        }
+        if (serverState.activeSessionId && !activeAutoSessionIdRef.current) {
+          activeAutoSessionIdRef.current = serverState.activeSessionId;
+          setPersistedActiveSessionId(serverState.activeSessionId);
+        }
+      })
+      .finally(() => {
+        serverHydratedRef.current = true;
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [compileAndFlushSessionSnapshot, mergeLoadedTranscripts]);
+
+  // Keep server-side persistent memory store in sync during active sessions
+  useEffect(() => {
+    if (!serverHydratedRef.current) return;
+    if (serverSyncTimerRef.current !== null) {
+      window.clearTimeout(serverSyncTimerRef.current);
+    }
+    serverSyncTimerRef.current = window.setTimeout(() => {
+      serverSyncTimerRef.current = null;
+      void syncServerMemoryState({
+        memory,
+        transcripts,
+        lastExtractedMessageId: getLastExtractedMessageId(),
+        activeSessionId: activeAutoSessionIdRef.current,
+        memoryClearedAt: getMemoryClearedAt(),
+      });
+    }, 650);
+    return () => {
+      if (serverSyncTimerRef.current !== null) {
+        window.clearTimeout(serverSyncTimerRef.current);
+        serverSyncTimerRef.current = null;
+      }
+    };
+  }, [memory, transcripts]);
+
+  // End-of-session hooks: Electron main close preparation + browser unload/pagehide/hidden beacon
+  useEffect(() => {
+    const handleBrowserUnload = () => {
+      const memoryBeforeLocal = latestMemoryRef.current;
+      const lastIdBeforeLocal = getLastExtractedMessageId();
+      const sessionIdBeforeLocal = activeAutoSessionIdRef.current;
+      const snapshot = compileAndFlushSessionSnapshot({ compileLocally: true });
+      if (!window.electronAPI) {
+        beaconCompileServerSession({
+          transcripts: snapshot.transcripts,
+          memory: memoryBeforeLocal,
+          lastExtractedMessageId: lastIdBeforeLocal,
+          activeSessionId: sessionIdBeforeLocal,
+          companionName: latestSettingsRef.current.name,
+          language: latestSettingsRef.current.language,
+        });
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        const snapshot = compileAndFlushSessionSnapshot({
+          compileLocally: false,
+        });
+        if (!window.electronAPI) {
+          beaconCompileServerSession({
+            transcripts: snapshot.transcripts,
+            memory: snapshot.memory,
+            lastExtractedMessageId: snapshot.lastExtractedMessageId ?? null,
+            activeSessionId: snapshot.activeSessionId ?? null,
+            companionName: latestSettingsRef.current.name,
+            language: latestSettingsRef.current.language,
+          });
+        }
+      }
+    };
+
+    window.addEventListener("beforeunload", handleBrowserUnload);
+    window.addEventListener("pagehide", handleBrowserUnload);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    const unsubscribePrepareClose = window.electronAPI?.onPrepareClose?.(() => {
+      const rawTranscripts = flushPendingTranscriptsSync();
+      latestTranscriptsRef.current = rawTranscripts;
+      const lastIdBeforeLocal = getLastExtractedMessageId();
+
+      // Synchronously flush raw transcripts + memory first, then hand off snapshot to Electron main
+      // so main process compiles with Gemini (or local fallback) and writes atomically before quit
       flushPersistentStateSync({
         settings: latestSettingsRef.current,
         memory: latestMemoryRef.current,
-        transcripts: latestTranscriptsRef.current,
+        transcripts: rawTranscripts,
+        lastExtractedMessageId: lastIdBeforeLocal,
+        activeSessionId: activeAutoSessionIdRef.current,
+        memoryClearedAt: getMemoryClearedAt(),
       });
-    };
-    window.addEventListener("beforeunload", handleFlushOnClose);
-    window.addEventListener("pagehide", handleFlushOnClose);
-    return () => {
-      window.removeEventListener("beforeunload", handleFlushOnClose);
-      window.removeEventListener("pagehide", handleFlushOnClose);
-    };
-  }, []);
 
-  // Automatic background memory extraction (after live calls end, after 6 new turns, or 8s idle)
+      window.electronAPI?.sendCloseSnapshot?.({
+        settings: latestSettingsRef.current,
+        memory: latestMemoryRef.current,
+        transcripts: rawTranscripts,
+        lastExtractedMessageId: lastIdBeforeLocal,
+        activeSessionId: activeAutoSessionIdRef.current,
+        memoryClearedAt: getMemoryClearedAt(),
+      });
+    });
+
+    return () => {
+      window.removeEventListener("beforeunload", handleBrowserUnload);
+      window.removeEventListener("pagehide", handleBrowserUnload);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      unsubscribePrepareClose?.();
+    };
+  }, [compileAndFlushSessionSnapshot, flushPendingTranscriptsSync]);
+
+  // Automatic background memory extraction (after live calls end, after 4 new turns, or 6s idle)
   const isAutoExtractingRef = useRef(false);
-  const activeAutoSessionIdRef = useRef<string | null>(null);
   const wasLiveConnectedRef = useRef(false);
   const autoExtractTimerRef = useRef<number | null>(null);
 
@@ -248,13 +477,10 @@ export default function App() {
     if (currentTranscripts.length < 2) return;
 
     const lastExtractedId = getLastExtractedMessageId();
-    const lastIdx = lastExtractedId
-      ? currentTranscripts.findIndex((t) => t.id === lastExtractedId)
-      : -1;
-    const unextractedTurns =
-      lastIdx >= 0
-        ? currentTranscripts.slice(lastIdx + 1)
-        : currentTranscripts;
+    const unextractedTurns = getUnextractedTranscripts(
+      currentTranscripts,
+      lastExtractedId
+    );
     if (unextractedTurns.length < 2) return;
 
     const tailMsgId = currentTranscripts[currentTranscripts.length - 1]?.id ?? null;
@@ -282,15 +508,36 @@ export default function App() {
           resolvedSessionId = merged.sessionId;
           return merged.next;
         });
+        setMemoryClearedAt(null);
         if (resolvedSessionId) {
           activeAutoSessionIdRef.current = resolvedSessionId;
+          setPersistedActiveSessionId(resolvedSessionId);
         }
       }
       if (tailMsgId) {
         markLastExtractedMessageId(tailMsgId);
       }
     } catch {
-      // Background auto-extraction fails silently so it never interrupts the user
+      // Deterministic local fallback if AI endpoint/key is unreachable or rate-limited
+      const localCompiled = compileSessionLocally({
+        transcripts: currentTranscripts,
+        memory: latestMemoryRef.current,
+        lastExtractedMessageId: lastExtractedId,
+        companionName: latestSettingsRef.current.name,
+        language: latestSettingsRef.current.language,
+        activeSessionId: activeAutoSessionIdRef.current,
+      });
+      if (localCompiled.compiledCount > 0) {
+        setMemory(localCompiled.memory);
+        setMemoryClearedAt(null);
+        if (localCompiled.activeSessionId) {
+          activeAutoSessionIdRef.current = localCompiled.activeSessionId;
+          setPersistedActiveSessionId(localCompiled.activeSessionId);
+        }
+        if (localCompiled.lastExtractedMessageId) {
+          markLastExtractedMessageId(localCompiled.lastExtractedMessageId);
+        }
+      }
     } finally {
       isAutoExtractingRef.current = false;
     }
@@ -305,18 +552,14 @@ export default function App() {
     const wasLive = wasLiveConnectedRef.current;
     wasLiveConnectedRef.current = isLiveConnected;
 
-    const lastExtractedId = getLastExtractedMessageId();
-    const lastIdx = lastExtractedId
-      ? transcripts.findIndex((t) => t.id === lastExtractedId)
-      : -1;
-    const unextractedCount =
-      lastIdx >= 0
-        ? transcripts.length - 1 - lastIdx
-        : transcripts.length;
+    const unextractedCount = getUnextractedTranscripts(
+      transcripts,
+      getLastExtractedMessageId()
+    ).length;
 
     if (unextractedCount < 2) return;
 
-    if ((wasLive && !isLiveConnected) || unextractedCount >= 6) {
+    if ((wasLive && !isLiveConnected) || unextractedCount >= 4) {
       void runBackgroundMemoryExtraction();
       return;
     }
@@ -324,7 +567,7 @@ export default function App() {
     autoExtractTimerRef.current = window.setTimeout(() => {
       autoExtractTimerRef.current = null;
       void runBackgroundMemoryExtraction();
-    }, 8000);
+    }, 6000);
 
     return () => {
       if (autoExtractTimerRef.current !== null) {
@@ -461,12 +704,43 @@ export default function App() {
     }));
   }, []);
 
+  const handleClearMemory = useCallback(() => {
+    const clearedIso = new Date().toISOString();
+    const tailId =
+      latestTranscriptsRef.current[latestTranscriptsRef.current.length - 1]?.id ??
+      null;
+    activeAutoSessionIdRef.current = null;
+    setPersistedActiveSessionId(null);
+    markLastExtractedMessageId(tailId);
+    setMemoryClearedAt(clearedIso);
+    setMemory(DEFAULT_MEMORY);
+    flushPersistentStateSync({
+      settings: latestSettingsRef.current,
+      memory: DEFAULT_MEMORY,
+      transcripts: latestTranscriptsRef.current,
+      lastExtractedMessageId: tailId,
+      activeSessionId: null,
+      memoryClearedAt: clearedIso,
+    });
+    void syncServerMemoryState({
+      memory: DEFAULT_MEMORY,
+      transcripts: latestTranscriptsRef.current,
+      lastExtractedMessageId: tailId,
+      activeSessionId: null,
+      memoryClearedAt: clearedIso,
+      replace: true,
+    });
+  }, []);
+
   const handleResetAll = useCallback(async () => {
+    const clearedIso = new Date().toISOString();
     stopLiveSession();
     stopScreenShare();
     clearTranscripts();
     activeAutoSessionIdRef.current = null;
+    setPersistedActiveSessionId(null);
     markLastExtractedMessageId(null);
+    setMemoryClearedAt(clearedIso);
     await clearStoredModelsDB();
     localModelsRef.current.forEach((m) => {
       if (m.url.startsWith("blob:")) URL.revokeObjectURL(m.url);
@@ -477,6 +751,22 @@ export default function App() {
     talkingHeadRef.current?.clearShapeKeyOverrides();
     setSettings(DEFAULT_SETTINGS);
     setMemory(DEFAULT_MEMORY);
+    flushPersistentStateSync({
+      settings: DEFAULT_SETTINGS,
+      memory: DEFAULT_MEMORY,
+      transcripts: [],
+      lastExtractedMessageId: null,
+      activeSessionId: null,
+      memoryClearedAt: clearedIso,
+    });
+    void syncServerMemoryState({
+      memory: DEFAULT_MEMORY,
+      transcripts: [],
+      lastExtractedMessageId: null,
+      activeSessionId: null,
+      memoryClearedAt: clearedIso,
+      replace: true,
+    });
   }, [clearTranscripts, stopLiveSession, stopScreenShare]);
 
   // Escape key closes open panels cleanly
@@ -868,6 +1158,7 @@ export default function App() {
         onResetShapeKeyOverrides={handleResetShapeKeyOverrides}
         systemInstructionPreview={systemInstruction}
         transcripts={transcripts}
+        onClearMemory={handleClearMemory}
         onResetAll={handleResetAll}
         isLiveConnected={isLiveConnected}
         onPreviewVoice={(v) => void previewVoice(v)}
