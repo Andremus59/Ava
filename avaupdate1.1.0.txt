@@ -1,0 +1,5 @@
+Un mécanisme complet de compilation en fin de session et de rechargement au démarrage est maintenant en place pour Electron (Windows).
+
+À la fermeture de l'application (ou lors de la mise en veille/fermeture d'onglet), les échanges non traités sont automatiquement compilés (via Gemini ou le compilateur local de secours) et sauvegardés de façon atomique avec copie de secours .bak sur disque (ava-persistence.json sous %APPDATA% pour Electron, et .data/ava-memory.json côté serveur). Au lancement suivant, l'application réconcilie d'abord d'éventuels échanges interrompus puis recharge et fusionne automatiquement les faits, résumés de session et transcriptions sauvegardés.
+
+Ajout d'un script manuel npm run memory:compile pour compiler à tout moment les sessions en attente.
