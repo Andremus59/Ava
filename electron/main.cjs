@@ -201,21 +201,45 @@ function createWindow() {
     }
   );
 
-  // Fournit l'écran principal lorsque getDisplayMedia() est appelé dans Electron
+  // Fournit l'écran où se trouve l'application lorsque getDisplayMedia() est appelé dans Electron
   session.defaultSession.setDisplayMediaRequestHandler(
-    async (_request, callback) => {
+    async (request, callback) => {
       try {
         const sources = await desktopCapturer.getSources({
           types: ["screen"],
+          thumbnailSize: { width: 0, height: 0 },
         });
         if (!sources || sources.length === 0) {
           return callback({});
         }
+
+        let targetSource = sources[0];
         try {
-          callback({ video: sources[0], audio: "loopback" });
+          const targetDisplay =
+            mainWindow && !mainWindow.isDestroyed()
+              ? screen.getDisplayMatching(mainWindow.getBounds())
+              : screen.getPrimaryDisplay();
+          const matched = sources.find(
+            (src) =>
+              src.display_id &&
+              String(src.display_id) === String(targetDisplay.id)
+          );
+          if (matched) {
+            targetSource = matched;
+          }
         } catch {
-          callback({ video: sources[0] });
+          // Fallback to primary source[0]
         }
+
+        if (request?.audioRequested) {
+          try {
+            callback({ video: targetSource, audio: "loopback" });
+            return;
+          } catch {
+            // Fallback to video-only below
+          }
+        }
+        callback({ video: targetSource });
       } catch (err) {
         console.error("Erreur desktopCapturer:", err);
         callback({});

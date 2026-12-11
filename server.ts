@@ -1190,8 +1190,8 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
                   },
                 });
                 const settleMs = Math.min(
-                  800,
-                  420 + Math.floor(cleanScreenImageBase64.length / 2500)
+                  280,
+                  180 + Math.floor(cleanScreenImageBase64.length / 8000)
                 );
                 await new Promise((r) => setTimeout(r, settleMs));
                 if (clientClosed || res.writableEnded) {
@@ -1686,6 +1686,7 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
           enabled?: boolean;
           data?: string;
           text?: string;
+          force?: boolean;
         };
 
         if (msg.type === "init") {
@@ -2105,21 +2106,25 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
           const cleanVideo = msg.data
             .replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "")
             .trim();
-          if (cleanVideo) {
+          const now = Date.now();
+          if (
+            cleanVideo &&
+            (msg.force || lastVideoSentAt === 0 || now - lastVideoSentAt >= 800)
+          ) {
             liveSession.sendRealtimeInput({
               video: {
                 data: cleanVideo,
                 mimeType: "image/jpeg",
               },
             });
-            lastVideoSentAt = Date.now();
+            lastVideoSentAt = now;
           }
         } else if (msg.type === "text" && msg.text) {
           pendingUserText = msg.text;
           if (lastVideoSentAt > 0) {
             const elapsed = Date.now() - lastVideoSentAt;
-            if (elapsed < 420) {
-              await new Promise((r) => setTimeout(r, 420 - elapsed));
+            if (elapsed < 180) {
+              await new Promise((r) => setTimeout(r, 180 - elapsed));
               if (!liveSession || isClosing) return;
             }
           }

@@ -126,6 +126,86 @@ function buildLiveInstructionWithRecentHistory(
   return `${baseInstruction}\n\n${header}\n${lines.join("\n")}`;
 }
 
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(""));
+}
+
+function computeFrameSignature(base64: string): string {
+  const len = base64.length;
+  if (len <= 64) return `${len}:${base64}`;
+  const samples: string[] = [String(len)];
+  const step = Math.max(1, Math.floor((len - 8) / 8));
+  for (let i = 0; i < 8; i++) {
+    const pos = Math.min(len - 4, i * step);
+    samples.push(base64.slice(pos, pos + 4));
+  }
+  return samples.join(":");
+}
+
+async function waitForDecodedVideoFrame(
+  videoEl: HTMLVideoElement,
+  timeoutMs = 1500
+): Promise<void> {
+  const hasDimensions = () =>
+    videoEl.readyState >= 2 &&
+    videoEl.videoWidth > 0 &&
+    videoEl.videoHeight > 0;
+
+  if (hasDimensions()) {
+    await new Promise<void>((resolve) => {
+      const rvfc = (
+        videoEl as HTMLVideoElement & {
+          requestVideoFrameCallback?: (cb: () => void) => number;
+        }
+      ).requestVideoFrameCallback;
+      if (typeof rvfc === "function") {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolve();
+        };
+        const timer = window.setTimeout(finish, 350);
+        rvfc.call(videoEl, () => {
+          window.clearTimeout(timer);
+          finish();
+        });
+      } else {
+        window.requestAnimationFrame(() => resolve());
+      }
+    });
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      videoEl.removeEventListener("loadeddata", onReady);
+      videoEl.removeEventListener("playing", onReady);
+      videoEl.removeEventListener("canplay", onReady);
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const onReady = () => {
+      if (hasDimensions()) {
+        window.requestAnimationFrame(finish);
+      }
+    };
+    const timer = window.setTimeout(finish, timeoutMs);
+    videoEl.addEventListener("loadeddata", onReady);
+    videoEl.addEventListener("playing", onReady);
+    videoEl.addEventListener("canplay", onReady);
+  });
+}
+
 export function useCompanionLive({
   systemInstruction,
   voice,
@@ -191,6 +271,13 @@ export function useCompanionLive({
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
   const screenCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const latestScreenFrameRef = useRef<string | null>(null);
+  const isCapturingFrameRef = useRef(false);
+  const lastSentFrameSigRef = useRef<{ sig: string; sentAt: number } | null>(
+    null
+  );
+  const lastPreviewSigRef = useRef<string | null>(null);
+  const screenPreviewObjectUrlRef = useRef<string | null>(null);
+  const previewRevokeTimersRef = useRef<Set<number>>(new Set());
 
   // Transcript streaming accumulators & active request abort controllers
   const pendingInputTextRef = useRef("");
@@ -474,38 +561,129 @@ export function useCompanionLive({
     micLevelRef.current = 0;
   }, []);
 
-  // Screen sharing & periodic JPEG frame capture (<= 1 FPS)
-  const captureScreenFrameNow = useCallback((): string | null => {
-    const vid = screenVideoRef.current;
-    const cvs = screenCanvasRef.current;
-    if (
-      !vid ||
-      !cvs ||
-      vid.readyState < 2 ||
-      vid.videoWidth === 0 ||
-      vid.videoHeight === 0
-    ) {
-      return null;
-    }
+  // Screen sharing & non-blocking periodic JPEG frame capture (<= 1 FPS)
+  const captureScreenFrameAsync = useCallback(
+    async (options?: { force?: boolean }): Promise<string | null> => {
+      const vid = screenVideoRef.current;
+      const cvs = screenCanvasRef.current;
+      if (!vid || !cvs) return null;
 
-    const maxDim = 896;
-    const largestSide = Math.max(vid.videoWidth, vid.videoHeight);
-    const scale = Math.min(1, maxDim / largestSide);
-    cvs.width = Math.max(1, Math.round(vid.videoWidth * scale));
-    cvs.height = Math.max(1, Math.round(vid.videoHeight * scale));
+      if (vid.paused) {
+        void vid.play().catch(() => undefined);
+      }
 
-    const ctx = cvs.getContext("2d");
-    if (!ctx) return null;
-    ctx.drawImage(vid, 0, 0, cvs.width, cvs.height);
+      if (vid.readyState < 2 || vid.videoWidth === 0 || vid.videoHeight === 0) {
+        return options?.force ? latestScreenFrameRef.current : null;
+      }
 
-    const dataUrl = cvs.toDataURL("image/jpeg", 0.72);
-    const base64 = dataUrl.split(",")[1];
-    if (!base64) return null;
+      if (isCapturingFrameRef.current) {
+        return options?.force ? latestScreenFrameRef.current : null;
+      }
 
-    latestScreenFrameRef.current = base64;
-    setScreenPreviewUrl(dataUrl);
-    return base64;
-  }, []);
+      isCapturingFrameRef.current = true;
+      try {
+        const maxDim = 896;
+        const largestSide = Math.max(vid.videoWidth, vid.videoHeight);
+        const scale = Math.min(1, maxDim / largestSide);
+        // Keep even pixel dimensions to prevent 4:2:0 JPEG edge artifacts on Windows
+        const targetW = Math.max(2, Math.round(vid.videoWidth * scale) & ~1);
+        const targetH = Math.max(2, Math.round(vid.videoHeight * scale) & ~1);
+
+        if (cvs.width !== targetW || cvs.height !== targetH) {
+          cvs.width = targetW;
+          cvs.height = targetH;
+        }
+
+        const ctx = cvs.getContext("2d", { alpha: false });
+        if (!ctx) return null;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.drawImage(vid, 0, 0, targetW, targetH);
+
+        const blob = await new Promise<Blob | null>((resolve) => {
+          cvs.toBlob((result) => resolve(result), "image/jpeg", 0.68);
+        });
+        if (!blob || screenVideoRef.current !== vid) {
+          return null;
+        }
+
+        const buffer = await blob.arrayBuffer();
+        if (screenVideoRef.current !== vid) {
+          return null;
+        }
+
+        const base64 = uint8ArrayToBase64(new Uint8Array(buffer));
+        if (!base64) return null;
+
+        latestScreenFrameRef.current = base64;
+
+        const sig = computeFrameSignature(base64);
+        if (
+          sig !== lastPreviewSigRef.current ||
+          !screenPreviewObjectUrlRef.current
+        ) {
+          lastPreviewSigRef.current = sig;
+          const nextPreviewUrl = URL.createObjectURL(blob);
+          const prevPreviewUrl = screenPreviewObjectUrlRef.current;
+          screenPreviewObjectUrlRef.current = nextPreviewUrl;
+          setScreenPreviewUrl(nextPreviewUrl);
+          if (prevPreviewUrl) {
+            const timerId = window.setTimeout(() => {
+              previewRevokeTimersRef.current.delete(timerId);
+              try {
+                URL.revokeObjectURL(prevPreviewUrl);
+              } catch {
+                // Ignore
+              }
+            }, 900);
+            previewRevokeTimersRef.current.add(timerId);
+          }
+        }
+
+        return base64;
+      } finally {
+        isCapturingFrameRef.current = false;
+      }
+    },
+    []
+  );
+
+  const sendVideoFrameIfConnected = useCallback(
+    (base64: string, force = false) => {
+      if (!base64) return;
+      const now = Date.now();
+      const sig = computeFrameSignature(base64);
+      const prev = lastSentFrameSigRef.current;
+      if (!force && prev && prev.sig === sig && now - prev.sentAt < 4000) {
+        return;
+      }
+
+      let sent = false;
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({ type: "video", data: base64, force })
+        );
+        sent = true;
+      }
+      if (isLiveConnectedRef.current && directLiveSessionRef.current) {
+        try {
+          directLiveSessionRef.current.sendRealtimeInput({
+            video: { data: base64, mimeType: "image/jpeg" },
+          });
+          sent = true;
+        } catch {
+          // Ignore transient send error when session is closing
+        }
+      }
+
+      if (sent) {
+        lastSentFrameSigRef.current = { sig, sentAt: now };
+      }
+    },
+    []
+  );
 
   const streamPcmChunkToAvatar = useCallback(
     async (pcmBase64: string) => {
@@ -937,13 +1115,19 @@ export function useCompanionLive({
         setIsLiveConnected(true);
         setIsConnecting(false);
 
-        const immediateFrame =
-          captureScreenFrameNow() || latestScreenFrameRef.current;
-        if (immediateFrame) {
-          session.sendRealtimeInput({
-            video: { data: immediateFrame, mimeType: "image/jpeg" },
-          });
-        }
+        void (async () => {
+          const immediateFrame =
+            (screenVideoRef.current
+              ? await captureScreenFrameAsync({ force: true })
+              : null) || latestScreenFrameRef.current;
+          if (
+            immediateFrame &&
+            directLiveSessionRef.current === session &&
+            !manualLiveStopRef.current
+          ) {
+            sendVideoFrameIfConnected(immediateFrame, true);
+          }
+        })();
 
         await startMicAudioCapture((base64Pcm) => {
           directLiveSessionRef.current?.sendRealtimeInput({
@@ -1000,11 +1184,19 @@ export function useCompanionLive({
           setIsLiveConnected(true);
           setIsConnecting(false);
 
-          const immediateFrame =
-            captureScreenFrameNow() || latestScreenFrameRef.current;
-          if (immediateFrame && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: "video", data: immediateFrame }));
-          }
+          void (async () => {
+            const immediateFrame =
+              (screenVideoRef.current
+                ? await captureScreenFrameAsync({ force: true })
+                : null) || latestScreenFrameRef.current;
+            if (
+              immediateFrame &&
+              wsRef.current === ws &&
+              ws.readyState === WebSocket.OPEN
+            ) {
+              sendVideoFrameIfConnected(immediateFrame, true);
+            }
+          })();
 
           void startMicAudioCapture((base64) => {
             if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -1104,9 +1296,10 @@ export function useCompanionLive({
     };
   }, [
     appendTranscript,
-    captureScreenFrameNow,
+    captureScreenFrameAsync,
     flushPendingTranscripts,
     isConnecting,
+    sendVideoFrameIfConnected,
     stopLiveSession,
     talkingHeadRef,
   ]);
@@ -1127,10 +1320,37 @@ export function useCompanionLive({
       screenStreamRef.current = null;
     }
     if (screenVideoRef.current) {
-      screenVideoRef.current.srcObject = null;
+      const vid = screenVideoRef.current;
       screenVideoRef.current = null;
+      try {
+        vid.pause();
+      } catch {
+        // Ignore
+      }
+      vid.srcObject = null;
+      if (vid.parentNode) {
+        vid.parentNode.removeChild(vid);
+      }
     }
+    screenCanvasRef.current = null;
+    isCapturingFrameRef.current = false;
     latestScreenFrameRef.current = null;
+    lastSentFrameSigRef.current = null;
+    lastPreviewSigRef.current = null;
+
+    for (const timerId of previewRevokeTimersRef.current) {
+      window.clearTimeout(timerId);
+    }
+    previewRevokeTimersRef.current.clear();
+    if (screenPreviewObjectUrlRef.current) {
+      try {
+        URL.revokeObjectURL(screenPreviewObjectUrlRef.current);
+      } catch {
+        // Ignore
+      }
+      screenPreviewObjectUrlRef.current = null;
+    }
+
     setScreenPreviewUrl(null);
     setIsWatchingScreen(false);
   }, []);
@@ -1152,6 +1372,8 @@ export function useCompanionLive({
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
         video: {
+          width: { max: 1920 },
+          height: { max: 1080 },
           frameRate: { ideal: 2, max: 5 },
         },
         audio: false,
@@ -1160,14 +1382,33 @@ export function useCompanionLive({
       screenStreamRef.current = stream;
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
+        if ("contentHint" in videoTrack) {
+          try {
+            videoTrack.contentHint = "detail";
+          } catch {
+            // Ignore unsupported hint
+          }
+        }
         videoTrack.onended = () => {
           stopScreenShare();
         };
       }
 
+      // Keep <video> attached in DOM (off-screen) so Chromium/Windows does not freeze decoding
       const videoEl = document.createElement("video");
       videoEl.muted = true;
       videoEl.playsInline = true;
+      videoEl.autoplay = true;
+      videoEl.tabIndex = -1;
+      videoEl.setAttribute("aria-hidden", "true");
+      videoEl.style.position = "fixed";
+      videoEl.style.left = "-9999px";
+      videoEl.style.top = "0px";
+      videoEl.style.width = "2px";
+      videoEl.style.height = "2px";
+      videoEl.style.opacity = "0.001";
+      videoEl.style.pointerEvents = "none";
+      document.body.appendChild(videoEl);
       videoEl.srcObject = stream;
       screenVideoRef.current = videoEl;
 
@@ -1175,29 +1416,24 @@ export function useCompanionLive({
       screenCanvasRef.current = canvas;
 
       await videoEl.play();
-      if (videoEl.readyState < 2 || videoEl.videoWidth === 0) {
-        await new Promise<void>((resolve) => {
-          const done = () => {
-            videoEl.removeEventListener("loadeddata", done);
-            videoEl.removeEventListener("canplay", done);
-            resolve();
-          };
-          videoEl.addEventListener("loadeddata", done);
-          videoEl.addEventListener("canplay", done);
-          window.setTimeout(done, 1200);
-        });
+      await waitForDecodedVideoFrame(videoEl, 1500);
+
+      if (screenVideoRef.current !== videoEl || !screenStreamRef.current) {
+        return;
       }
 
-      const streamFrame = () => {
-        const base64 = captureScreenFrameNow();
-        if (!base64) return;
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: "video", data: base64 }));
-        }
-      };
+      const initialBase64 = await captureScreenFrameAsync({ force: true });
+      if (initialBase64) {
+        sendVideoFrameIfConnected(initialBase64, true);
+      }
 
-      streamFrame();
-      screenTimerRef.current = window.setInterval(streamFrame, 1500);
+      screenTimerRef.current = window.setInterval(() => {
+        void captureScreenFrameAsync().then((base64) => {
+          if (base64) {
+            sendVideoFrameIfConnected(base64, false);
+          }
+        });
+      }, 1050);
       setIsWatchingScreen(true);
     } catch (err) {
       const name = err instanceof DOMException ? err.name : "";
@@ -1216,7 +1452,7 @@ export function useCompanionLive({
       }
       stopScreenShare();
     }
-  }, [captureScreenFrameNow, stopScreenShare]);
+  }, [captureScreenFrameAsync, sendVideoFrameIfConnected, stopScreenShare]);
 
   const toggleScreenShare = useCallback(() => {
     if (isWatchingScreen) {
@@ -1246,9 +1482,10 @@ export function useCompanionLive({
       });
 
       // Capture the freshest screen frame at the exact moment of sending
-      const freshFrame = screenVideoRef.current
-        ? captureScreenFrameNow() || latestScreenFrameRef.current
-        : latestScreenFrameRef.current;
+      const freshFrame =
+        (screenVideoRef.current
+          ? await captureScreenFrameAsync({ force: true })
+          : null) || latestScreenFrameRef.current;
 
       if (
         isLiveConnectedRef.current &&
@@ -1257,7 +1494,7 @@ export function useCompanionLive({
       ) {
         isThinkingRef.current = true;
         if (freshFrame) {
-          wsRef.current.send(JSON.stringify({ type: "video", data: freshFrame }));
+          sendVideoFrameIfConnected(freshFrame, true);
         }
         wsRef.current.send(JSON.stringify({ type: "text", text }));
         return;
@@ -1266,9 +1503,7 @@ export function useCompanionLive({
       if (isLiveConnectedRef.current && directLiveSessionRef.current) {
         isThinkingRef.current = true;
         if (freshFrame) {
-          directLiveSessionRef.current.sendRealtimeInput({
-            video: { data: freshFrame, mimeType: "image/jpeg" },
-          });
+          sendVideoFrameIfConnected(freshFrame, true);
         }
         let messageForLive = text;
         if (
@@ -1331,7 +1566,7 @@ export function useCompanionLive({
               message: text,
               history,
               systemInstruction: systemInstructionRef.current,
-              screenImageBase64: latestScreenFrameRef.current || undefined,
+              screenImageBase64: freshFrame || undefined,
               voiceName: voiceRef.current,
               language: languageRef.current,
               webSearchEnabled: webSearchEnabledRef.current,
@@ -1384,7 +1619,7 @@ export function useCompanionLive({
               message: text,
               history,
               systemInstruction: systemInstructionRef.current,
-              screenImageBase64: latestScreenFrameRef.current || undefined,
+              screenImageBase64: freshFrame || undefined,
               language: languageRef.current,
               webSearchEnabled: webSearchEnabledRef.current,
               signal: chatAbort.signal,
@@ -1434,7 +1669,7 @@ export function useCompanionLive({
               message: text,
               history,
               systemInstruction: systemInstructionRef.current,
-              screenImageBase64: latestScreenFrameRef.current || undefined,
+              screenImageBase64: freshFrame || undefined,
               voiceName: voiceRef.current,
               language: languageRef.current,
               webSearchEnabled: webSearchEnabledRef.current,
@@ -1555,7 +1790,7 @@ export function useCompanionLive({
               message: text,
               history,
               systemInstruction: systemInstructionRef.current,
-              screenImageBase64: latestScreenFrameRef.current || undefined,
+              screenImageBase64: freshFrame || undefined,
               language: languageRef.current,
               webSearchEnabled: webSearchEnabledRef.current,
               stream: true,
@@ -1705,8 +1940,9 @@ export function useCompanionLive({
     },
     [
       appendTranscript,
-      captureScreenFrameNow,
+      captureScreenFrameAsync,
       companionName,
+      sendVideoFrameIfConnected,
       streamPcmChunkToAvatar,
       talkingHeadRef,
     ]

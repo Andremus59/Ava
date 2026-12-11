@@ -528,9 +528,14 @@ export async function directStreamChat(params: {
     { text: string } | { inlineData: { mimeType: string; data: string } }
   > = [];
   if (params.screenImageBase64) {
-    userParts.push({
-      inlineData: { mimeType: "image/jpeg", data: params.screenImageBase64 },
-    });
+    const cleanImg = params.screenImageBase64
+      .replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "")
+      .trim();
+    if (cleanImg) {
+      userParts.push({
+        inlineData: { mimeType: "image/jpeg", data: cleanImg },
+      });
+    }
   }
   userParts.push({ text: params.message.trim() });
   contents.push({ role: "user", parts: userParts });
@@ -790,11 +795,16 @@ export async function directChatLiveTurn(params: {
         }
         sessionRef = session;
         if (params.screenImageBase64) {
-          session.sendRealtimeInput({
-            video: { data: params.screenImageBase64, mimeType: "image/jpeg" },
-          });
-          await new Promise((r) => window.setTimeout(r, 450));
-          if (params.signal.aborted) return;
+          const cleanImg = params.screenImageBase64
+            .replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "")
+            .trim();
+          if (cleanImg) {
+            session.sendRealtimeInput({
+              video: { data: cleanImg, mimeType: "image/jpeg" },
+            });
+            await new Promise((r) => window.setTimeout(r, 220));
+            if (params.signal.aborted) return;
+          }
         }
         const turns = [
           ...params.history
