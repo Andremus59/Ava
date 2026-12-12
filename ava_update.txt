@@ -2,22 +2,28 @@
 
 ---
 
-## 🇫🇷 Mise à jour — Ava (Lecture mémoire au démarrage & Fenêtre redimensionnable)
+## 🇫🇷 Mise à jour — Ava (Mode proactif autonome, détection écran/fenêtres & anti-répétition)
 
-Cette mise à jour fiabilise la vérification de la mémoire persistante au lancement et améliore l'ergonomie de la fenêtre sans bordure ainsi que le placement des contrôles autour de l'avatar 3D.
+Cette mise à jour introduit le mode proactif autonome avec contrôle visuel et réglages synchronisés, renforce la détection d'écran et de fenêtres Windows ainsi que la fiabilité de la persistance mémoire à la fermeture, et enrichit la variété stylistique d'Ava.
 
 ### 🛠️ Nouveautés et améliorations
-- **Vérification de lecture mémoire au lancement :** Appel explicite de la fonction de lecture de la mémoire persistante juste après l'initialisation (côté processus principal Electron et interface React) avec journalisation des données chargées.
-- **Fenêtre Electron sans bordure redimensionnable :** Redimensionnement actif depuis tous les bords et coins (taille minimale `300×380`), sauvegarde automatique des dimensions et de la position, et mise à l'échelle fluide du modèle 3D, y compris en mode transparent.
-- **Alignement compact des contrôles :** La barre de navigation inférieure et les sous-titres sont désormais positionnés directement au ras du bas du modèle 3D avec un espacement réduit pour garder les commandes proches de l'avatar.
+- **Mode proactif autonome et contrôles UI :** Ajout d'un bouton dédié dans le menu principal sous le modèle, d'un badge de statut en haut de l'écran et d'une option synchronisée dans les réglages. L'avatar peut réagir spontanément (nouvelle application sur l'écran partagé, publication d'une vidéo ou d'un contenu web, suggestion de pause) et s'efface immédiatement dès la reprise de la parole ou de la saisie.
+- **Observation écran et détection fenêtres Windows :** Démarrage automatique de l'observation écran à l'activation du mode autonome (et au lancement Electron si déjà actif) sans blocage en arrière-plan ; détection native des fenêtres Windows via Electron combinée à une détection visuelle plus réactive, un repli automatique de modèle et un délai d'expiration audio en mode direct.
+- **Résumés proactifs sans tour utilisateur :** Le compilateur local génère un résumé dédié pour les sessions contenant uniquement des observations autonomes sans réponse utilisateur, et enrichit le résumé de la session active lors de la réconciliation au démarrage sans créer de doublon.
+- **Synchronisation mémoire et fermeture fiables :** Mise à jour instantanée de la référence dans `appendTranscript` pour conserver toute remarque autonome récente à la fermeture, mise à jour synchrone de l'identifiant de session active lors de l'extraction automatique, et annulation du minuteur de sauvegarde des dimensions de fenêtre à la fermeture afin d'éviter tout conflit d'écriture sur `ava-persistence.json` et `.bak`.
+- **Repli Gemini à la fermeture Electron :** Bascule de la compilation à la fermeture vers `gemini-3.1-flash-lite` avant le recours au compilateur local déterministe.
+- **Diversification du vocabulaire et anti-répétition :** Règles anti-clichés permanentes interdisant les formules répétitives (« C'est super ! », « Génial ! », « N'hésite pas », « Bon courage ! », « Oh, »…) avec variation des amorces et verbes d'action sans paraphrase ; détecteur dynamique analysant les 6 dernières répliques d'Ava (texte, contexte vocal entre les tours et observations proactives) pour limiter les amorces et mots sur-utilisés tout en faisant tourner 6 angles de style.
 
 ---
 
-## 🇬🇧 Update — Ava (Startup Memory Verification & Resizable Frameless Window)
+## 🇬🇧 Update — Ava (Autonomous Proactive Mode, Screen/Window Detection & Anti-Repetition)
 
-This update adds explicit startup verification for persistent memory loading and improves frameless window ergonomics along with control alignment around the 3D avatar.
+This update introduces autonomous proactive mode with UI controls and synced settings, strengthens screen and Windows window detection as well as shutdown memory persistence reliability, and expands Ava's lexical variety.
 
 ### 🛠️ New Features & Improvements
-- **Startup Memory Read Verification:** Explicit call to the persistent memory read function right after initialization (across both Electron main process and React UI) with console logging of loaded data.
-- **Resizable Frameless Electron Window:** Full resizing support from all edges and corners (`300×380` minimum size), automatic saving of window dimensions and position, and smooth 3D model scaling, even in transparent mode.
-- **Compact Bottom Control Alignment:** The bottom navigation bar and subtitles now sit flush beneath the 3D model with reduced spacing to keep controls close to the avatar.
+- **Autonomous Proactive Mode & UI Controls:** Added a dedicated button in the main menu below the model, a status badge at the top of the screen, and a synced option in settings. The avatar can react spontaneously (opening an app on the shared screen, publishing a video or web content, suggesting a break) and yields immediately as soon as you speak or type.
+- **Screen Observation & Windows Window Detection:** Automatic screen observation startup when enabling proactive mode (and on Electron launch when already enabled) without blocking in the background; native Windows window detection via Electron paired with more responsive visual detection, automatic model fallback, and an audio timeout in live mode.
+- **Proactive Summaries Without User Turns:** The local compiler now generates a dedicated summary for sessions containing only autonomous observations without a user reply, and updates the active session summary during startup reconciliation without creating duplicates.
+- **Reliable Sync & Shutdown Persistence:** `appendTranscript` now updates the live reference immediately so recent autonomous remarks are preserved on close, automatic extraction updates the active session ID synchronously, and the window-bounds save timer is cleared on shutdown to prevent write conflicts on `ava-persistence.json` and `.bak`.
+- **Electron Shutdown Gemini Fallback:** Shutdown compilation now falls back to `gemini-3.1-flash-lite` before running the deterministic local compiler.
+- **Vocabulary Diversification & Anti-Repetition:** Permanent anti-cliché rules banning repetitive stock phrases ("C'est super !", "Génial !", "N'hésite pas", "Bon courage !", "Oh, "…) while varying sentence starters and action verbs without paraphrasing; dynamic anti-repetition detector inspecting Ava's last 6 replies (text chat, live voice turn context, and proactive screen observations) to block recent openings and overused words while rotating across 6 style angles.

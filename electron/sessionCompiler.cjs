@@ -152,7 +152,20 @@ function buildLocalSessionSummary(turns, companionName, language) {
     .map((t) => t.text.replace(/\s+/g, " ").trim())
     .filter(Boolean);
 
-  if (userMessages.length === 0) return "";
+  if (userMessages.length === 0) {
+    const companionMessages = turns
+      .filter((t) => t.role === "companion" || t.role === "model")
+      .map((t) => t.text.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    if (companionMessages.length === 0) return "";
+    const preview = companionMessages
+      .slice(-3)
+      .map((msg) => (msg.length > 90 ? `${msg.slice(0, 87).trim()}...` : msg))
+      .join(" / ");
+    return isEn
+      ? `Autonomous observations by ${companionName} (${companionMessages.length} remark(s)): "${preview}".`
+      : `Observations autonomes de ${companionName} (${companionMessages.length} intervention(s)) : « ${preview} ».`;
+  }
 
   const cleanSnippets = userMessages
     .slice(-4)
@@ -263,11 +276,31 @@ function compileSessionExchangesLocally({
   }
 
   const localFacts = extractFactsHeuristically(unextracted, language);
-  const localSummary = buildLocalSessionSummary(
+  let localSummary = buildLocalSessionSummary(
     unextracted,
     companionName,
     language
   );
+  const existingTarget = updateSessionId
+    ? normalizeMemory(existingMemory).sessions.find((s) => s.id === updateSessionId)
+    : null;
+  if (existingTarget && localSummary && !unextracted.some((t) => t.role === "user")) {
+    const lastProactive = [...unextracted]
+      .reverse()
+      .find((t) => t.role === "companion" || t.role === "model")?.text;
+    const snippet = lastProactive
+      ? lastProactive.replace(/\s+/g, " ").trim().slice(0, 85)
+      : "";
+    if (snippet && !existingTarget.summary.includes(snippet)) {
+      const note =
+        language === "en"
+          ? ` [Autonomous: "${snippet}"]`
+          : ` [Autonome : « ${snippet} »]`;
+      localSummary = `${existingTarget.summary.slice(0, 220)}${note}`;
+    } else {
+      localSummary = existingTarget.summary;
+    }
+  }
   const merged = mergeMemoryWithExtracted(
     existingMemory,
     localFacts,
@@ -337,21 +370,21 @@ async function compileSessionExchangesWithGemini({
         ? `Compile this desktop companion session into long-term memory.\nKnown facts:\n${knownList || "(none)"}\n\nSession exchange:\n${dialogue}\n\nReturn JSON with keys "newFacts" (array of concise NEW durable facts about the user, empty array if none) and "sessionSummary" (1 concise sentence summarizing what was discussed).`
         : `Compile cette session du compagnon IA en mémoire à long terme.\nFaits déjà connus :\n${knownList || "(aucun)"}\n\nÉchanges de la session :\n${dialogue}\n\nRetourne du JSON avec les clés "newFacts" (liste des NOUVEAUX faits durables sur l'utilisateur, [] s'il n'y en a aucun) et "sessionSummary" (1 phrase concise résumant les échanges).`;
 
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(timeoutMs),
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseMimeType: "application/json",
-            thinkingConfig: { thinkingLevel: "LOW" },
-          },
-        }),
-      });
-
-      if (res.ok) {
+      const tryModelCompile = async (modelName, thinkingLevel) => {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(timeoutMs),
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: "application/json",
+              thinkingConfig: { thinkingLevel },
+            },
+          }),
+        });
+        if (!res.ok) return null;
         const data = await res.json();
         const rawText =
           data?.candidates?.[0]?.content?.parts
@@ -362,7 +395,23 @@ async function compileSessionExchangesWithGemini({
           .replace(/^```(?:json)?\s*/i, "")
           .replace(/\s*```$/i, "")
           .trim();
-        const parsed = JSON.parse(cleaned || "{}");
+        try {
+          return JSON.parse(cleaned || "{}");
+        } catch {
+          const s = cleaned.indexOf("{");
+          const e = cleaned.lastIndexOf("}");
+          if (s >= 0 && e > s) {
+            return JSON.parse(cleaned.slice(s, e + 1));
+          }
+          return null;
+        }
+      };
+
+      const parsed =
+        (await tryModelCompile("gemini-4-hydrogen", "LOW").catch(() => null)) ||
+        (await tryModelCompile("gemini-3.1-flash-lite", "MINIMAL").catch(() => null));
+
+      if (parsed && typeof parsed === "object") {
         const aiFacts = Array.isArray(parsed.newFacts) ? parsed.newFacts : [];
         const aiSummary =
           typeof parsed.sessionSummary === "string"
@@ -424,12 +473,18 @@ function reconcilePersistenceStore(rawStore) {
       ? store.lastExtractedMessageId
       : null;
 
+  const activeSessionId =
+    typeof store.activeSessionId === "string" && store.activeSessionId
+      ? store.activeSessionId
+      : null;
+
   const compiled = compileSessionExchangesLocally({
     transcripts,
     existingMemory,
     lastExtractedMessageId,
     companionName,
     language,
+    updateSessionId: activeSessionId,
   });
 
   if (compiled.compiledTurnsCount > 0) {
@@ -440,6 +495,7 @@ function reconcilePersistenceStore(rawStore) {
         memory: compiled.memory,
         transcripts: compiled.transcripts,
         lastExtractedMessageId: compiled.lastExtractedMessageId,
+        activeSessionId: compiled.sessionId || activeSessionId || null,
         updatedAt: new Date().toISOString(),
       },
       compiled,

@@ -19,6 +19,7 @@ import {
   Upload,
   Volume2,
   X,
+  Zap,
 } from "lucide-react";
 import type {
   AvatarFraming,
@@ -1597,6 +1598,63 @@ export function SettingsDrawer({
                     <span
                       className={`inline-block h-4 w-4 rounded-md transition-transform ${
                         settings.webSearchEnabled
+                          ? "translate-x-5.5 bg-[#E2B887]"
+                          : "translate-x-1 bg-zinc-400"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-black/30 px-3 py-3">
+                  <div className="flex min-w-0 items-start gap-2.5">
+                    <Zap
+                      className={`mt-0.5 h-4 w-4 shrink-0 ${
+                        settings.proactiveModeEnabled
+                          ? "text-[#E2B887]"
+                          : "text-zinc-500"
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                        <span>
+                          {isEn
+                            ? `Autonomous mode: ${settings.proactiveModeEnabled ? "Enabled" : "Disabled"}`
+                            : `Interactions autonomes : ${settings.proactiveModeEnabled ? "Activées" : "Désactivées"}`}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] leading-snug text-zinc-400">
+                        {isEn
+                          ? "Allows spontaneous reactions when launching apps, publishing items on the web, or taking healthy breaks."
+                          : "Autorise des réactions spontanées à l'ouverture d'une application, lors d'une publication sur le web ou pour suggérer une pause."}
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settings.proactiveModeEnabled}
+                    aria-label={
+                      isEn
+                        ? "Toggle Autonomous mode"
+                        : "Activer ou désactiver les interactions autonomes"
+                    }
+                    onClick={() =>
+                      onUpdateSettings((prev) => ({
+                        ...prev,
+                        proactiveModeEnabled: !prev.proactiveModeEnabled,
+                      }))
+                    }
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-lg border transition-colors ${
+                      settings.proactiveModeEnabled
+                        ? "border-[#E2B887]/70 bg-[#E2B887]/25"
+                        : "border-white/15 bg-white/5"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 rounded-md transition-transform ${
+                        settings.proactiveModeEnabled
                           ? "translate-x-5.5 bg-[#E2B887]"
                           : "translate-x-1 bg-zinc-400"
                       }`}

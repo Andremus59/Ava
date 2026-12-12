@@ -188,6 +188,7 @@ function createWindow() {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
     },
   });
 
@@ -272,6 +273,10 @@ function createWindow() {
     event.preventDefault();
     if (closeInFlight) return;
     closeInFlight = true;
+    if (boundsSaveTimer) {
+      clearTimeout(boundsSaveTimer);
+      boundsSaveTimer = null;
+    }
 
     const targetWin = mainWindow;
     const latestBounds =
@@ -899,6 +904,51 @@ ipcMain.handle("search-web", async (_event, rawPrompt, language = "fr") => {
     sources,
   };
 });
+
+const IGNORED_PROACTIVE_WINDOWS = new Set([
+  "",
+  "task switching",
+  "program manager",
+  "windows input experience",
+  "msctfime ui",
+  "default ime",
+  "nvidia geforce overlay",
+  "amd software",
+]);
+
+ipcMain.handle("proactive:get-windows-snapshot", async () => {
+  try {
+    const sources = await desktopCapturer.getSources({
+      types: ["window"],
+      thumbnailSize: { width: 0, height: 0 },
+    });
+    const ownTitle =
+      mainWindow && !mainWindow.isDestroyed()
+        ? String(mainWindow.getTitle() || "").trim().toLowerCase()
+        : "";
+    const windows = [];
+    const seen = new Set();
+    for (const src of sources || []) {
+      const name = String(src?.name || "").trim();
+      const lower = name.toLowerCase();
+      if (!name || IGNORED_PROACTIVE_WINDOWS.has(lower)) continue;
+      if (ownTitle && lower === ownTitle) continue;
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      windows.push({
+        id: String(src.id || name),
+        name: name.slice(0, 140),
+      });
+      if (windows.length >= 16) break;
+    }
+    return { ok: true, windows };
+  } catch (err) {
+    console.error("[Ava Proactif] Erreur lecture fenêtres Windows:", err);
+    return { ok: false, windows: [] };
+  }
+});
+
+app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 
 app.whenReady().then(() => {
   reconcilePersistenceOnStartup();

@@ -60,10 +60,26 @@ export interface CompanionSettings {
   language: CompanionLanguage;
   voice: VoiceName;
   webSearchEnabled: boolean;
+  proactiveModeEnabled: boolean;
   personality: PersonalitySpec;
   display: DisplaySpec;
   activeModelId: string;
   customModelUrl: string;
+}
+
+export type ProactiveCategory =
+  | "app_opened"
+  | "web_published"
+  | "break_reminder"
+  | "milestone"
+  | "none";
+
+export interface ProactiveEvaluationResult {
+  shouldSpeak: boolean;
+  category: ProactiveCategory;
+  screenSummary: string;
+  mood: CompanionMood;
+  message: string;
 }
 
 export interface WebSearchSource {
@@ -136,6 +152,10 @@ export interface ElectronAPI {
     contextBlock?: string;
     sources?: WebSearchSource[];
     error?: string;
+  }>;
+  getOpenWindowsSnapshot?: () => Promise<{
+    ok?: boolean;
+    windows?: Array<{ id: string; name: string }>;
   }>;
   loadPersistentStateSync?: () => ElectronPersistentStore | null;
   savePersistentState?: (patch: ElectronPersistentStore) => void;

@@ -14,6 +14,7 @@ import {
   SlidersHorizontal,
   Volume2,
   VolumeX,
+  Zap,
 } from "lucide-react";
 import type { CompanionLanguage } from "../types/companion";
 import { UI_COPY } from "../utils/i18n";
@@ -27,6 +28,7 @@ interface ControlDockProps {
   isMicMuted: boolean;
   isWatchingScreen: boolean;
   webSearchEnabled: boolean;
+  proactiveModeEnabled: boolean;
   showSubtitles: boolean;
   textInputOpen: boolean;
   onToggleTextInput: () => void;
@@ -35,6 +37,7 @@ interface ControlDockProps {
   onToggleMute: () => void;
   onToggleScreenShare: () => void;
   onToggleWebSearch: () => void;
+  onToggleProactiveMode: () => void;
   onToggleSubtitles: () => void;
   onOpenSettings: () => void;
   onSendText: (text: string) => void;
@@ -53,6 +56,7 @@ export function ControlDock({
   isMicMuted,
   isWatchingScreen,
   webSearchEnabled,
+  proactiveModeEnabled,
   showSubtitles,
   textInputOpen,
   onToggleTextInput,
@@ -61,6 +65,7 @@ export function ControlDock({
   onToggleMute,
   onToggleScreenShare,
   onToggleWebSearch,
+  onToggleProactiveMode,
   onToggleSubtitles,
   onOpenSettings,
   onSendText,
@@ -155,7 +160,7 @@ export function ControlDock({
             onClick={onStartLive}
             disabled={isConnecting}
             title={copy.startCallTitle}
-            className="inline-flex h-8 sm:h-9 items-center gap-1.5 sm:gap-2 whitespace-nowrap shrink-0 rounded-xl bg-[#E2B887] px-2.5 sm:px-3.5 text-[11px] sm:text-xs font-semibold text-zinc-950 transition-all hover:brightness-105 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887]"
+            className="inline-flex h-7 sm:h-9 items-center gap-1 sm:gap-2 whitespace-nowrap shrink-0 rounded-xl bg-[#E2B887] px-2 sm:px-3.5 text-[11px] sm:text-xs font-semibold text-zinc-950 transition-all hover:brightness-105 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887]"
           >
             {isConnecting ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -171,16 +176,16 @@ export function ControlDock({
               onClick={onToggleMute}
               title={isMicMuted ? copy.unmuteMic : copy.muteMic}
               aria-label={isMicMuted ? copy.unmuteMic : copy.muteMic}
-              className={`inline-flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887] ${
+              className={`inline-flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887] ${
                 isMicMuted
                   ? "bg-red-500/20 text-red-300 hover:bg-red-500/30"
                   : "bg-white/10 text-zinc-100 hover:bg-white/15"
               }`}
             >
               {isMicMuted ? (
-                <MicOff className="h-4 w-4" aria-hidden="true" />
+                <MicOff className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
               ) : (
-                <Mic className="h-4 w-4" aria-hidden="true" />
+                <Mic className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
               )}
             </button>
 
@@ -189,9 +194,9 @@ export function ControlDock({
               onClick={onStopLive}
               title={copy.endCall}
               aria-label={copy.endCall}
-              className="inline-flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-red-500/15 text-red-300 transition-colors hover:bg-red-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+              className="inline-flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-red-500/15 text-red-300 transition-colors hover:bg-red-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
             >
-              <PhoneOff className="h-4 w-4" aria-hidden="true" />
+              <PhoneOff className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
             </button>
           </>
         )}
@@ -205,13 +210,13 @@ export function ControlDock({
           title={copy.toggleTextTitle}
           aria-label={copy.toggleTextTitle}
           aria-pressed={textInputOpen}
-          className={`inline-flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887] ${
+          className={`inline-flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887] ${
             textInputOpen
               ? "bg-white/15 text-[#E2B887]"
               : "text-zinc-300 hover:bg-white/10 hover:text-white"
           }`}
         >
-          <MessageSquare className="h-4 w-4" aria-hidden="true" />
+          <MessageSquare className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
         </button>
 
         {/* Screen share toggle */}
@@ -223,16 +228,16 @@ export function ControlDock({
             isWatchingScreen ? copy.stopScreenTitle : copy.startScreenTitle
           }
           aria-pressed={isWatchingScreen}
-          className={`inline-flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887] ${
+          className={`inline-flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887] ${
             isWatchingScreen
               ? "bg-[#E2B887]/20 text-[#E2B887] hover:bg-[#E2B887]/30"
               : "text-zinc-300 hover:bg-white/10 hover:text-white"
           }`}
         >
           {isWatchingScreen ? (
-            <Monitor className="h-4 w-4" aria-hidden="true" />
+            <Monitor className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
           ) : (
-            <MonitorOff className="h-4 w-4" aria-hidden="true" />
+            <MonitorOff className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
           )}
         </button>
 
@@ -245,16 +250,40 @@ export function ControlDock({
             webSearchEnabled ? copy.webSearchOnTitle : copy.webSearchOffTitle
           }
           aria-pressed={webSearchEnabled}
-          className={`relative inline-flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887] ${
+          className={`relative inline-flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887] ${
             webSearchEnabled
               ? "bg-[#E2B887]/20 text-[#E2B887] hover:bg-[#E2B887]/30"
               : "text-zinc-300 hover:bg-white/10 hover:text-white"
           }`}
         >
-          <Globe className="h-4 w-4" aria-hidden="true" />
+          <Globe className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
           {webSearchEnabled && (
             <span
-              className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[#E2B887]"
+              className="absolute right-1 top-1 sm:right-1.5 sm:top-1.5 h-1.5 w-1.5 rounded-full bg-[#E2B887]"
+              aria-hidden="true"
+            />
+          )}
+        </button>
+
+        {/* Autonomous proactive interactions toggle */}
+        <button
+          type="button"
+          onClick={onToggleProactiveMode}
+          title={proactiveModeEnabled ? copy.proactiveOnTitle : copy.proactiveOffTitle}
+          aria-label={
+            proactiveModeEnabled ? copy.proactiveOnTitle : copy.proactiveOffTitle
+          }
+          aria-pressed={proactiveModeEnabled}
+          className={`relative inline-flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887] ${
+            proactiveModeEnabled
+              ? "bg-[#E2B887]/20 text-[#E2B887] hover:bg-[#E2B887]/30"
+              : "text-zinc-300 hover:bg-white/10 hover:text-white"
+          }`}
+        >
+          <Zap className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+          {proactiveModeEnabled && (
+            <span
+              className="absolute right-1 top-1 sm:right-1.5 sm:top-1.5 h-1.5 w-1.5 rounded-full bg-[#E2B887]"
               aria-hidden="true"
             />
           )}
@@ -271,16 +300,16 @@ export function ControlDock({
             showSubtitles ? copy.hideSubtitlesTitle : copy.showSubtitlesTitle
           }
           aria-pressed={showSubtitles}
-          className={`inline-flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887] ${
+          className={`inline-flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887] ${
             showSubtitles
               ? "text-zinc-100 hover:bg-white/10"
               : "text-zinc-500 hover:bg-white/10 hover:text-zinc-300"
           }`}
         >
           {showSubtitles ? (
-            <Captions className="h-4 w-4" aria-hidden="true" />
+            <Captions className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
           ) : (
-            <CaptionsOff className="h-4 w-4" aria-hidden="true" />
+            <CaptionsOff className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
           )}
         </button>
 
@@ -292,7 +321,7 @@ export function ControlDock({
           onClick={onToggleLanguage}
           title={copy.switchLangTitle}
           aria-label={copy.switchLangTitle}
-          className="inline-flex h-8 min-w-[30px] sm:h-9 sm:min-w-[36px] shrink-0 items-center justify-center rounded-xl px-1.5 sm:px-2 font-[var(--font-mono)] text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-zinc-200 transition-colors hover:bg-white/10 hover:text-[#E2B887] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887]"
+          className="inline-flex h-7 min-w-[26px] sm:h-9 sm:min-w-[36px] shrink-0 items-center justify-center rounded-xl px-1 sm:px-2 font-[var(--font-mono)] text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-zinc-200 transition-colors hover:bg-white/10 hover:text-[#E2B887] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887]"
         >
           {language.toUpperCase()}
         </button>
@@ -303,9 +332,9 @@ export function ControlDock({
           onClick={onOpenSettings}
           title={copy.settingsTitle}
           aria-label={copy.settingsTitle}
-          className="inline-flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl text-zinc-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887]"
+          className="inline-flex h-7 w-7 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl text-zinc-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E2B887]"
         >
-          <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+          <SlidersHorizontal className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
         </button>
       </nav>
     </div>

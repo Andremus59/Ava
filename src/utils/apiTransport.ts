@@ -7,6 +7,9 @@ import {
 } from "@google/genai";
 import type {
   CompanionLanguage,
+  CompanionMood,
+  ProactiveCategory,
+  ProactiveEvaluationResult,
   SearchEntryPointChip,
   VoiceName,
   WebSearchSource,
@@ -16,6 +19,7 @@ import {
   performClientFallbackWebSearch,
   shouldTriggerWebSearch,
 } from "./clientWebSearch";
+import { extractRepetitivePatterns } from "./lexicalVariety";
 
 declare const process:
   | {
@@ -498,6 +502,7 @@ export async function directStreamChat(params: {
   screenImageBase64?: string;
   language: CompanionLanguage;
   webSearchEnabled: boolean;
+  isProactive?: boolean;
   signal: AbortSignal;
   onChunk: (chunk: string) => void;
   onSources?: (
@@ -588,6 +593,7 @@ export async function directStreamChat(params: {
   };
 
   if (
+    !params.isProactive &&
     params.webSearchEnabled &&
     shouldTriggerWebSearch(params.message, {
       hasScreenContext: Boolean(params.screenImageBase64),
@@ -637,6 +643,7 @@ export async function directChatLiveTurn(params: {
   voiceName: VoiceName;
   language: CompanionLanguage;
   webSearchEnabled: boolean;
+  isProactive?: boolean;
   signal: AbortSignal;
   onPcmBase64: (pcmBase64: string) => Promise<void>;
   onTranscriptDelta: (delta: string) => void;
@@ -657,6 +664,7 @@ export async function directChatLiveTurn(params: {
 
   // Separate web search from gemini-4-live audio turn (native Google Search + CORS client fallback)
   if (
+    !params.isProactive &&
     params.webSearchEnabled &&
     shouldTriggerWebSearch(params.message, {
       hasScreenContext: Boolean(params.screenImageBase64),
@@ -905,6 +913,314 @@ export async function directPreviewVoice(params: {
         sessionRef = session;
         session.sendClientContent({
           turns: [{ role: "user", parts: [{ text: samplePrompt }] }],
+          turnComplete: true,
+        });
+      })
+      .catch(finish);
+  });
+}
+
+function parseProactiveJsonSafe(rawText: string): {
+  shouldSpeak?: boolean;
+  category?: string;
+  screenSummary?: string;
+  mood?: string;
+  message?: string;
+} {
+  const cleaned = String(rawText || "{}")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  try {
+    return JSON.parse(cleaned || "{}") as {
+      shouldSpeak?: boolean;
+      category?: string;
+      screenSummary?: string;
+      mood?: string;
+      message?: string;
+    };
+  } catch {
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1)) as {
+        shouldSpeak?: boolean;
+        category?: string;
+        screenSummary?: string;
+        mood?: string;
+        message?: string;
+      };
+    }
+    return {};
+  }
+}
+
+export async function directEvaluateProactiveScreen(params: {
+  screenImageBase64?: string;
+  windowContext?: string;
+  previousScreenSummary: string;
+  recentProactiveMessages: string[];
+  companionName: string;
+  language: CompanionLanguage;
+  systemInstruction?: string;
+}): Promise<ProactiveEvaluationResult> {
+  const cleanImage = (params.screenImageBase64 || "")
+    .replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "")
+    .trim();
+  const cleanWindowContext = (params.windowContext || "").trim();
+
+  if (!cleanImage && !cleanWindowContext) {
+    return {
+      shouldSpeak: false,
+      category: "none",
+      screenSummary: params.previousScreenSummary || "",
+      mood: "neutral",
+      message: "",
+    };
+  }
+
+  const ai = createDirectAiClient(false);
+  const isEn = params.language === "en";
+  const recentList = params.recentProactiveMessages
+    .slice(-5)
+    .map((m) => `- "${m}"`)
+    .join("\n");
+  const { repeatedWords, recentOpeners } = extractRepetitivePatterns(
+    params.recentProactiveMessages,
+    params.language
+  );
+  const avoidLineEn =
+    recentOpeners.length > 0 || repeatedWords.length > 0
+      ? `\nStrictly avoid reusing these recent openers or repeated words: ${[
+          ...recentOpeners.map((o) => `"${o}"`),
+          ...repeatedWords,
+        ].join(", ")}.`
+      : "";
+  const avoidLineFr =
+    recentOpeners.length > 0 || repeatedWords.length > 0
+      ? `\nÉvite absolument de réutiliser ces débuts de phrase ou mots récents : ${[
+          ...recentOpeners.map((o) => `« ${o} »`),
+          ...repeatedWords,
+        ].join(", ")}.`
+      : "";
+
+  const windowSection = cleanWindowContext
+    ? isEn
+      ? `\nDetected desktop window changes:\n${cleanWindowContext}\n`
+      : `\nChangements détectés dans les fenêtres Windows :\n${cleanWindowContext}\n`
+    : "";
+
+  const prompt = isEn
+    ? `You are ${params.companionName}, an autonomous desktop AI companion silently observing the user's computer.
+Previous screen summary: ${params.previousScreenSummary ? `"${params.previousScreenSummary}"` : "(none yet)"}${windowSection}
+Recent autonomous comments you already said (never repeat similar remarks):
+${recentList || "- (none)"}${avoidLineEn}
+
+Analyze this new screen/window state and decide if you should speak up spontaneously right now.
+Respond with shouldSpeak=true ONLY for clear, notable transitions or moments:
+1. "app_opened": The user just launched or switched to a distinct new application, creative tool, IDE, browser workspace, or software compared to the previous summary/windows.
+2. "web_published": The user just published, uploaded, posted, or deployed a video, article, social post, or project on the web (e.g., YouTube/TikTok/social publish confirmation, upload complete, deploy live) — offer warm encouragement or congratulations!
+3. "milestone": A notable achievement, build completion, or visible hurdle where brief, friendly encouragement is genuinely welcome.
+
+Set shouldSpeak=false ("none", message="") for routine browsing, normal scrolling, reading text, video playback in progress, minor UI changes, or repeating the same context as Previous screen summary.
+Style rule: Use rich, varied, idiomatic English. Never reuse stock openers like "Oh, you just opened..." or "Good luck!" or "Awesome!". Vary sentence structure (a playful detail, crisp question, or vivid observation).
+Keep "message" to 1 or 2 natural, warm spoken sentences in English (no bullet points, no markdown, no prefixes, no mood tags). Always fill "screenSummary" with a short 4-10 word description of the current main window/activity.`
+    : `Tu es ${params.companionName}, une présence IA de bureau autonome qui observe l'ordinateur de l'utilisateur.
+Résumé précédent de l'écran : ${params.previousScreenSummary ? `"${params.previousScreenSummary}"` : "(aucun pour l'instant)"}${windowSection}
+Tes dernières remarques autonomes (ne répète jamais une remarque similaire) :
+${recentList || "- (aucune)"}${avoidLineFr}
+
+Analyse cette nouvelle capture/fenêtre et décide s'il est pertinent de prendre la parole spontanément maintenant.
+Réponds shouldSpeak=true UNIQUEMENT lors d'un événement clair et marquant :
+1. "app_opened" : L'utilisateur vient d'ouvrir ou de basculer vers une nouvelle application, un logiciel, un outil créatif, un éditeur de code ou un nouvel espace par rapport au résumé précédent ou aux fenêtres précédentes.
+2. "web_published" : L'utilisateur vient de publier, mettre en ligne, téléverser ou poster une vidéo, un article, un message ou un projet sur le web (confirmation de publication YouTube/TikTok/réseaux sociaux, upload terminé, déploiement réussi) — encourage-le ou félicite-le chaleureusement !
+3. "milestone" : Une étape notable, une réussite visible ou un moment où un bref encouragement bienveillant est vraiment utile.
+
+Mets shouldSpeak=false ("none", message="") pour une navigation ordinaire, un simple défilement, de la lecture, une vidéo déjà en cours ou si le contexte principal n'a pas vraiment changé.
+Consigne de style : Emploie un français riche, naturel et varié. Évite les tournures répétitives (« Oh, tu viens d'ouvrir... », « Bon courage ! », « Bravo pour... », « C'est super »). Change d'angle (question complice, détail visuel précis, clin d'œil léger, vocabulaire expressif).
+Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en français (sans puces, sans markdown, sans balise [humeur:...]). Remplis toujours "screenSummary" avec une description courte (4 à 10 mots) de l'activité/application principale visible.`;
+
+  const parts: Array<
+    { text: string } | { inlineData: { mimeType: string; data: string } }
+  > = [];
+  if (cleanImage) {
+    parts.push({ inlineData: { mimeType: "image/jpeg", data: cleanImage } });
+  }
+  parts.push({ text: prompt });
+
+  const schema = {
+    type: Type.OBJECT,
+    properties: {
+      shouldSpeak: { type: Type.BOOLEAN },
+      category: { type: Type.STRING },
+      screenSummary: { type: Type.STRING },
+      mood: { type: Type.STRING },
+      message: { type: Type.STRING },
+    },
+    required: [
+      "shouldSpeak",
+      "category",
+      "screenSummary",
+      "mood",
+      "message",
+    ],
+  };
+
+  let responseText = "{}";
+  try {
+    const response = await ai.models.generateContent({
+      model: "gemini-4-hydrogen",
+      contents: { parts },
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: "application/json",
+        responseSchema: schema,
+      },
+    });
+    responseText = response.text ?? "{}";
+  } catch (primaryErr) {
+    console.warn(
+      "[Ava Proactif] Échec gemini-4-hydrogen, repli sur gemini-3.1-flash-lite :",
+      primaryErr
+    );
+    const fallbackResponse = await ai.models.generateContent({
+      model: "gemini-3.1-flash-lite",
+      contents: { parts },
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        responseMimeType: "application/json",
+        responseSchema: schema,
+      },
+    });
+    responseText = fallbackResponse.text ?? "{}";
+  }
+
+  const parsed = parseProactiveJsonSafe(responseText);
+
+  const allowedCategories = new Set<ProactiveCategory>([
+    "app_opened",
+    "web_published",
+    "break_reminder",
+    "milestone",
+    "none",
+  ]);
+  const allowedMoods = new Set<CompanionMood>([
+    "neutral",
+    "listening",
+    "thinking",
+    "smile",
+    "surprised",
+    "teasing",
+  ]);
+
+  const rawCat = String(parsed.category) as ProactiveCategory;
+  const category: ProactiveCategory = allowedCategories.has(rawCat)
+    ? rawCat
+    : "none";
+  const rawMood = String(parsed.mood) as CompanionMood;
+  const mood: CompanionMood = allowedMoods.has(rawMood) ? rawMood : "smile";
+  const message = String(parsed.message ?? "").trim();
+  const shouldSpeak = Boolean(parsed.shouldSpeak) && message.length > 0;
+
+  return {
+    shouldSpeak,
+    category: shouldSpeak ? category : "none",
+    screenSummary: String(parsed.screenSummary ?? "").trim().slice(0, 140),
+    mood,
+    message: shouldSpeak ? message : "",
+  };
+}
+
+export async function directSpeakProactiveText(params: {
+  message: string;
+  voiceName: VoiceName;
+  language: CompanionLanguage;
+  systemInstruction: string;
+  signal: AbortSignal;
+  onPcmBase64: (pcmBase64: string) => Promise<void>;
+}): Promise<void> {
+  const cleanMessage = params.message.trim();
+  if (!cleanMessage) return;
+
+  const liveAi = createDirectAiClient(true);
+  const speechPrompt =
+    params.language === "en"
+      ? `Speak this spontaneous line aloud warmly and naturally, with no extra intro or explanation: "${cleanMessage}"`
+      : `Prononce à voix haute, chaleureusement et naturellement cette réplique spontanée, sans rien ajouter ni commenter : « ${cleanMessage} »`;
+
+  let sessionRef: Awaited<ReturnType<GoogleGenAI["live"]["connect"]>> | null =
+    null;
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timeoutId = 0;
+
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutId) window.clearTimeout(timeoutId);
+      params.signal.removeEventListener("abort", onAbort);
+      try {
+        sessionRef?.close();
+      } catch {
+        // Ignore
+      }
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const onAbort = () => finish(new DOMException("Aborted", "AbortError"));
+    if (params.signal.aborted) {
+      onAbort();
+      return;
+    }
+    params.signal.addEventListener("abort", onAbort, { once: true });
+
+    timeoutId = window.setTimeout(() => {
+      finish(new Error("Proactive speech timeout"));
+    }, 18000);
+
+    liveAi.live
+      .connect({
+        model: "gemini-4-live",
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: params.voiceName },
+            },
+          },
+          systemInstruction: params.systemInstruction || undefined,
+        },
+        callbacks: {
+          onmessage: (msg: LiveServerMessage) => {
+            if (params.signal.aborted) return;
+            for (const part of msg.serverContent?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                void params.onPcmBase64(part.inlineData.data);
+              }
+            }
+            if (msg.serverContent?.turnComplete) {
+              finish();
+            }
+          },
+          onerror: (err) => finish(err),
+          onclose: () => finish(),
+        },
+      })
+      .then((session) => {
+        if (params.signal.aborted || settled) {
+          try {
+            session.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        sessionRef = session;
+        session.sendClientContent({
+          turns: [{ role: "user", parts: [{ text: speechPrompt }] }],
           turnComplete: true,
         });
       })

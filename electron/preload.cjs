@@ -19,6 +19,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
   searchWeb: (query, language) => {
     return ipcRenderer.invoke("search-web", query, language);
   },
+  getOpenWindowsSnapshot: () => {
+    return ipcRenderer.invoke("proactive:get-windows-snapshot");
+  },
   loadPersistentStateSync: () => {
     return ipcRenderer.sendSync("storage:load-sync");
   },

@@ -213,7 +213,20 @@ function buildLocalSessionSummary(
     .map((t) => t.text.replace(/\s+/g, " ").trim())
     .filter(Boolean);
 
-  if (userMessages.length === 0) return "";
+  if (userMessages.length === 0) {
+    const companionMessages = turns
+      .filter((t) => t.role === "companion")
+      .map((t) => t.text.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    if (companionMessages.length === 0) return "";
+    const preview = companionMessages
+      .slice(-3)
+      .map((m) => (m.length > 90 ? `${m.slice(0, 87).trim()}...` : m))
+      .join(" / ");
+    return language === "en"
+      ? `Autonomous observations by ${companionName} (${companionMessages.length} remark(s)): "${preview}".`
+      : `Observations autonomes de ${companionName} (${companionMessages.length} intervention(s)) : « ${preview} ».`;
+  }
   const preview = userMessages
     .slice(-4)
     .map((m) => (m.length > 90 ? `${m.slice(0, 87).trim()}...` : m))
@@ -415,7 +428,23 @@ export function loadAndReconcileServerMemoryState(): ServerPersistedMemoryState 
   );
   if (unextracted.length > 0) {
     const facts = extractFactsLocally(unextracted, "fr");
-    const summary = buildLocalSessionSummary(unextracted, "Clara", "fr");
+    let summary = buildLocalSessionSummary(unextracted, "Clara", "fr");
+    const existingTarget = state.activeSessionId
+      ? state.memory.sessions.find((s) => s.id === state.activeSessionId)
+      : undefined;
+    if (existingTarget && summary && !unextracted.some((t) => t.role === "user")) {
+      const lastProactive = [...unextracted]
+        .reverse()
+        .find((t) => t.role === "companion")?.text;
+      const snippet = lastProactive
+        ? lastProactive.replace(/\s+/g, " ").trim().slice(0, 85)
+        : "";
+      if (snippet && !existingTarget.summary.includes(snippet)) {
+        summary = `${existingTarget.summary.slice(0, 220)} [Autonome : « ${snippet} »]`;
+      } else {
+        summary = existingTarget.summary;
+      }
+    }
     const merged = mergeExtractedIntoMemory(
       state.memory,
       facts,

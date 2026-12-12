@@ -22,6 +22,7 @@ import {
   loadAndReconcileServerMemoryState,
   saveServerMemoryState,
 } from "./server/sessionMemoryStore.ts";
+import { extractRepetitivePatterns } from "./src/utils/lexicalVariety.ts";
 
 let searchGroundingCooldownUntil = 0;
 const SEARCH_COOLDOWN_MS = 60_000;
@@ -484,6 +485,7 @@ async function startServer() {
         language = "fr",
         stream = false,
         webSearchEnabled = false,
+        isProactive = false,
       } = req.body as {
         message?: string;
         history?: ChatHistoryTurn[];
@@ -492,6 +494,7 @@ async function startServer() {
         language?: "fr" | "en";
         stream?: boolean;
         webSearchEnabled?: boolean;
+        isProactive?: boolean;
       };
 
       if (!message || !message.trim()) {
@@ -556,6 +559,7 @@ async function startServer() {
       });
 
       const shouldUseSearchForTurn =
+        !isProactive &&
         Boolean(webSearchEnabled) &&
         shouldTriggerWebSearch(message.trim(), {
           hasScreenContext: Boolean(screenImageBase64),
@@ -956,6 +960,7 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
       voiceName,
       language = "fr",
       webSearchEnabled = false,
+      isProactive = false,
     } = req.body as {
       message?: string;
       history?: ChatHistoryTurn[];
@@ -964,6 +969,7 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
       voiceName?: string;
       language?: "fr" | "en";
       webSearchEnabled?: boolean;
+      isProactive?: boolean;
     };
 
     if (!message || !message.trim()) {
@@ -1226,6 +1232,7 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
       };
 
       const shouldUseSearchForLiveTurn =
+        !isProactive &&
         Boolean(webSearchEnabled) &&
         shouldTriggerWebSearch(message.trim(), {
           hasScreenContext: Boolean(cleanScreenImageBase64),
@@ -1405,6 +1412,365 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
             liveSession = session;
             session.sendClientContent({
               turns: [{ role: "user", parts: [{ text: samplePrompt }] }],
+              turnComplete: true,
+            });
+          })
+          .catch(safeReject);
+      });
+
+      finishStream();
+    } catch (err) {
+      if (!clientClosed && !res.writableEnded) {
+        const classified = classifyGeminiError(err);
+        res.write(
+          `data: ${JSON.stringify({ error: classified.message, code: classified.code })}\n\n`
+        );
+      }
+      finishStream();
+    }
+  });
+
+  // Evaluate a screen/window change for autonomous proactive companion reactions
+  app.post("/api/proactive/evaluate", async (req, res) => {
+    try {
+      const {
+        screenImageBase64,
+        windowContext = "",
+        previousScreenSummary = "",
+        recentProactiveMessages = [],
+        companionName = "Clara",
+        language = "fr",
+      } = req.body as {
+        screenImageBase64?: string;
+        windowContext?: string;
+        previousScreenSummary?: string;
+        recentProactiveMessages?: string[];
+        companionName?: string;
+        language?: "fr" | "en";
+        systemInstruction?: string;
+      };
+
+      const cleanImage = (screenImageBase64 || "")
+        .replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "")
+        .trim();
+      const cleanWindowContext = (windowContext || "").trim();
+
+      if (!cleanImage && !cleanWindowContext) {
+        res.json({
+          shouldSpeak: false,
+          category: "none",
+          screenSummary: previousScreenSummary || "",
+          mood: "neutral",
+          message: "",
+        });
+        return;
+      }
+
+      const ai = getAiClient();
+      const isEn = language === "en";
+      const recentList = recentProactiveMessages
+        .slice(-5)
+        .map((m) => `- "${m}"`)
+        .join("\n");
+      const { repeatedWords, recentOpeners } = extractRepetitivePatterns(
+        recentProactiveMessages,
+        language
+      );
+      const avoidLineEn =
+        recentOpeners.length > 0 || repeatedWords.length > 0
+          ? `\nStrictly avoid reusing these recent openers or repeated words: ${[
+              ...recentOpeners.map((o) => `"${o}"`),
+              ...repeatedWords,
+            ].join(", ")}.`
+          : "";
+      const avoidLineFr =
+        recentOpeners.length > 0 || repeatedWords.length > 0
+          ? `\nÉvite absolument de réutiliser ces débuts de phrase ou mots récents : ${[
+              ...recentOpeners.map((o) => `« ${o} »`),
+              ...repeatedWords,
+            ].join(", ")}.`
+          : "";
+
+      const windowSection = cleanWindowContext
+        ? isEn
+          ? `\nDetected desktop window changes:\n${cleanWindowContext}\n`
+          : `\nChangements détectés dans les fenêtres Windows :\n${cleanWindowContext}\n`
+        : "";
+
+      const prompt = isEn
+        ? `You are ${companionName}, an autonomous desktop AI companion silently observing the user's computer.
+Previous screen summary: ${previousScreenSummary ? `"${previousScreenSummary}"` : "(none yet)"}${windowSection}
+Recent autonomous comments you already said (never repeat similar remarks):
+${recentList || "- (none)"}${avoidLineEn}
+
+Analyze this new screen/window state and decide if you should speak up spontaneously right now.
+Respond with shouldSpeak=true ONLY for clear, notable transitions or moments:
+1. "app_opened": The user just launched or switched to a distinct new application, creative tool, IDE, browser workspace, or software compared to the previous summary/windows.
+2. "web_published": The user just published, uploaded, posted, or deployed a video, article, social post, or project on the web (e.g., YouTube/TikTok/social publish confirmation, upload complete, deploy live) — offer warm encouragement or congratulations!
+3. "milestone": A notable achievement, build completion, or visible hurdle where brief, friendly encouragement is genuinely welcome.
+
+Set shouldSpeak=false ("none", message="") for routine browsing, normal scrolling, reading text, video playback in progress, minor UI changes, or repeating the same context as Previous screen summary.
+Style rule: Use rich, varied, idiomatic English. Never reuse stock openers like "Oh, you just opened..." or "Good luck!" or "Awesome!". Vary sentence structure (a playful detail, crisp question, or vivid observation).
+Keep "message" to 1 or 2 natural, warm spoken sentences in English (no bullet points, no markdown, no prefixes, no mood tags). Always fill "screenSummary" with a short 4-10 word description of the current main window/activity.`
+        : `Tu es ${companionName}, une présence IA de bureau autonome qui observe l'ordinateur de l'utilisateur.
+Résumé précédent de l'écran : ${previousScreenSummary ? `"${previousScreenSummary}"` : "(aucun pour l'instant)"}${windowSection}
+Tes dernières remarques autonomes (ne répète jamais une remarque similaire) :
+${recentList || "- (aucune)"}${avoidLineFr}
+
+Analyse cette nouvelle capture/fenêtre et décide s'il est pertinent de prendre la parole spontanément maintenant.
+Réponds shouldSpeak=true UNIQUEMENT lors d'un événement clair et marquant :
+1. "app_opened" : L'utilisateur vient d'ouvrir ou de basculer vers une nouvelle application, un logiciel, un outil créatif, un éditeur de code ou un nouvel espace par rapport au résumé précédent ou aux fenêtres précédentes.
+2. "web_published" : L'utilisateur vient de publier, mettre en ligne, téléverser ou poster une vidéo, un article, un message ou un projet sur le web (confirmation de publication YouTube/TikTok/réseaux sociaux, upload terminé, déploiement réussi) — encourage-le ou félicite-le chaleureusement !
+3. "milestone" : Une étape notable, une réussite visible ou un moment où un bref encouragement bienveillant est vraiment utile.
+
+Mets shouldSpeak=false ("none", message="") pour une navigation ordinaire, un simple défilement, de la lecture, une vidéo déjà en cours ou si le contexte principal n'a pas vraiment changé.
+Consigne de style : Emploie un français riche, naturel et varié. Évite les tournures répétitives (« Oh, tu viens d'ouvrir... », « Bon courage ! », « Bravo pour... », « C'est super »). Change d'angle (question complice, détail visuel précis, clin d'œil léger, vocabulaire expressif).
+Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en français (sans puces, sans markdown, sans balise [humeur:...]). Remplis toujours "screenSummary" avec une description courte (4 à 10 mots) de l'activité/application principale visible.`;
+
+      const parts: Array<
+        { text: string } | { inlineData: { mimeType: string; data: string } }
+      > = [];
+      if (cleanImage) {
+        parts.push({
+          inlineData: {
+            mimeType: "image/jpeg",
+            data: cleanImage,
+          },
+        });
+      }
+      parts.push({ text: prompt });
+
+      const schema = {
+        type: Type.OBJECT,
+        properties: {
+          shouldSpeak: { type: Type.BOOLEAN },
+          category: { type: Type.STRING },
+          screenSummary: { type: Type.STRING },
+          mood: { type: Type.STRING },
+          message: { type: Type.STRING },
+        },
+        required: [
+          "shouldSpeak",
+          "category",
+          "screenSummary",
+          "mood",
+          "message",
+        ],
+      };
+
+      let rawText = "{}";
+      try {
+        const response = await ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: { parts },
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: "application/json",
+            responseSchema: schema,
+          },
+        });
+        rawText = response.text ?? "{}";
+      } catch {
+        const fallbackResponse = await ai.models.generateContent({
+          model: "gemini-3.1-flash-lite",
+          contents: { parts },
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: "application/json",
+            responseSchema: schema,
+          },
+        });
+        rawText = fallbackResponse.text ?? "{}";
+      }
+
+      const cleanedJson = rawText
+        .trim()
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/i, "")
+        .trim();
+      let parsed: {
+        shouldSpeak?: boolean;
+        category?: string;
+        screenSummary?: string;
+        mood?: string;
+        message?: string;
+      } = {};
+      try {
+        parsed = JSON.parse(cleanedJson || "{}");
+      } catch {
+        const s = cleanedJson.indexOf("{");
+        const e = cleanedJson.lastIndexOf("}");
+        if (s >= 0 && e > s) {
+          parsed = JSON.parse(cleanedJson.slice(s, e + 1));
+        }
+      }
+
+      const allowedCategories = new Set([
+        "app_opened",
+        "web_published",
+        "break_reminder",
+        "milestone",
+        "none",
+      ]);
+      const allowedMoods = new Set([
+        "neutral",
+        "listening",
+        "thinking",
+        "smile",
+        "surprised",
+        "teasing",
+      ]);
+
+      const category = allowedCategories.has(String(parsed.category))
+        ? parsed.category
+        : "none";
+      const mood = allowedMoods.has(String(parsed.mood))
+        ? parsed.mood
+        : "smile";
+      const message = String(parsed.message ?? "").trim();
+      const shouldSpeak = Boolean(parsed.shouldSpeak) && message.length > 0;
+
+      res.json({
+        shouldSpeak,
+        category: shouldSpeak ? category : "none",
+        screenSummary: String(parsed.screenSummary ?? "").trim().slice(0, 140),
+        mood,
+        message: shouldSpeak ? message : "",
+      });
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      res.status(classified.status).json({ error: classified.message });
+    }
+  });
+
+  // Stream a spontaneous proactive utterance in the companion's neural voice
+  app.post("/api/proactive/speak", async (req, res) => {
+    const {
+      message,
+      voiceName,
+      language = "fr",
+      systemInstruction,
+    } = req.body as {
+      message?: string;
+      voiceName?: string;
+      language?: "fr" | "en";
+      systemInstruction?: string;
+    };
+
+    const cleanMessage = (message || "").trim();
+    if (!cleanMessage) {
+      res.status(400).json({ error: "Empty proactive message." });
+      return;
+    }
+
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+
+    let liveSession: Awaited<ReturnType<GoogleGenAI["live"]["connect"]>> | null =
+      null;
+    let settled = false;
+    let clientClosed = false;
+
+    const finishStream = () => {
+      if (settled) return;
+      settled = true;
+      if (liveSession) {
+        try {
+          liveSession.close();
+        } catch {
+          // Ignore
+        }
+        liveSession = null;
+      }
+      if (!res.writableEnded) {
+        res.end();
+      }
+    };
+
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        finishStream();
+      }
+    });
+
+    try {
+      const liveAi = getBetaAiClient();
+      const chosenVoice = resolveLiveVoiceName(voiceName, language);
+      const accentNote = getServerAccentNote(chosenVoice, language);
+      const speechPrompt =
+        language === "en"
+          ? `Speak this spontaneous line aloud warmly and naturally, with no extra intro or explanation: "${cleanMessage}"`
+          : `Prononce à voix haute, chaleureusement et naturellement cette réplique spontanée, sans rien ajouter ni commenter : « ${cleanMessage} »`;
+
+      await new Promise<void>((resolve, reject) => {
+        const timeoutId = setTimeout(() => {
+          reject(new Error("Proactive speech timeout."));
+        }, 25000);
+
+        const safeResolve = () => {
+          clearTimeout(timeoutId);
+          resolve();
+        };
+        const safeReject = (err: unknown) => {
+          clearTimeout(timeoutId);
+          reject(err);
+        };
+
+        liveAi.live
+          .connect({
+            model: "gemini-4-live",
+            config: {
+              responseModalities: [Modality.AUDIO],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: chosenVoice },
+                },
+              },
+              systemInstruction: `${systemInstruction || ""}${accentNote}`.trim() || undefined,
+            },
+            callbacks: {
+              onmessage: (liveMsg: LiveServerMessage) => {
+                if (clientClosed || res.writableEnded) {
+                  safeResolve();
+                  return;
+                }
+                const content = liveMsg.serverContent;
+                for (const part of content?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data) {
+                    res.write(
+                      `data: ${JSON.stringify({ pcmBase64: part.inlineData.data })}\n\n`
+                    );
+                  }
+                }
+                if (content?.turnComplete) {
+                  res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+                  safeResolve();
+                }
+              },
+              onerror: (err) => safeReject(err),
+              onclose: () => {
+                if (!settled && !clientClosed) {
+                  safeResolve();
+                }
+              },
+            },
+          })
+          .then((session) => {
+            if (clientClosed) {
+              try {
+                session.close();
+              } catch {
+                // Ignore
+              }
+              safeResolve();
+              return;
+            }
+            liveSession = session;
+            session.sendClientContent({
+              turns: [{ role: "user", parts: [{ text: speechPrompt }] }],
               turnComplete: true,
             });
           })
@@ -1647,6 +2013,7 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
     let isClosing = false;
     let lastVideoSentAt = 0;
     let currentSessionLang: "fr" | "en" = "fr";
+    let currentSessionVoice = "fr-fr-assistant-12";
 
     let webSearchMode: "off" | "native" | "function" = "off";
     let pendingUserText: string | null = null;
@@ -1683,6 +2050,7 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
           voiceName?: string;
           language?: "fr" | "en";
           webSearchEnabled?: boolean;
+          proactiveModeEnabled?: boolean;
           enabled?: boolean;
           data?: string;
           text?: string;
@@ -1705,6 +2073,7 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
             msg.language === "en" ? "en" : "fr";
           currentSessionLang = sessionLang;
           const chosenVoice = resolveLiveVoiceName(msg.voiceName, sessionLang);
+          currentSessionVoice = chosenVoice;
           const baseLiveInstruction =
             msg.systemInstruction ||
             (sessionLang === "en"
@@ -1715,6 +2084,7 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
 
           // Separate Live audio from native googleSearch tool by using functionDeclarations
           webSearchMode = msg.webSearchEnabled ? "function" : "off";
+          let useNativeProactivity = Boolean(msg.proactiveModeEnabled);
           let readySent = false;
           let receivedModelOutput = false;
           let turnHadOutput = false;
@@ -1744,6 +2114,9 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
                 },
                 inputAudioTranscription: {},
                 outputAudioTranscription: {},
+                ...(useNativeProactivity
+                  ? { proactivity: { proactiveAudio: true, proactiveVideo: true } }
+                  : {}),
                 ...(tools.length > 0 ? { tools } : {}),
                 systemInstruction: liveSystemInstruction,
               },
@@ -2060,14 +2433,24 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
               });
             } else {
               const rawInitMsg = extractErrorText(initErr).toLowerCase();
-              const isSetupGlitch1011 =
-                rawInitMsg.includes("1011") ||
-                rawInitMsg.includes("before setup completed");
-              if (isSetupGlitch1011 && !isClosing) {
-                await new Promise((resolve) => setTimeout(resolve, 450));
-                await withRetry(() => connectLiveWithRetry(1), 2, 600);
+              if (
+                useNativeProactivity &&
+                (rawInitMsg.includes("proactiv") ||
+                  rawInitMsg.includes("invalid_argument") ||
+                  rawInitMsg.includes("1007"))
+              ) {
+                useNativeProactivity = false;
+                await withRetry(() => connectLiveWithRetry(1), 2, 500);
               } else {
-                throw initErr;
+                const isSetupGlitch1011 =
+                  rawInitMsg.includes("1011") ||
+                  rawInitMsg.includes("before setup completed");
+                if (isSetupGlitch1011 && !isClosing) {
+                  await new Promise((resolve) => setTimeout(resolve, 450));
+                  await withRetry(() => connectLiveWithRetry(1), 2, 600);
+                } else {
+                  throw initErr;
+                }
               }
             }
           }
@@ -2077,7 +2460,17 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
 
         if (!liveSession) return;
 
-        if (msg.type === "setWebSearch") {
+        if (msg.type === "updateInstruction" && msg.systemInstruction) {
+          try {
+            liveSession.sendContextUpdate({
+              systemInstruction:
+                msg.systemInstruction +
+                getServerAccentNote(currentSessionVoice, currentSessionLang),
+            });
+          } catch {
+            // Ignore if mid-call context update is unsupported
+          }
+        } else if (msg.type === "setWebSearch") {
           const enabled = Boolean(msg.enabled);
           webSearchMode = enabled ? "function" : "off";
           try {

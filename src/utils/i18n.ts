@@ -74,6 +74,9 @@ export const UI_COPY: Record<
     webSearchOnTitle: string;
     webSearchOffTitle: string;
     webSearchBadge: string;
+    proactiveOnTitle: string;
+    proactiveOffTitle: string;
+    proactiveBadge: string;
     webSourcesLabel: string;
     clearSourcesTitle: string;
     searchSuggestionsLabel: string;
@@ -120,6 +123,9 @@ export const UI_COPY: Record<
     webSearchOnTitle: "Recherche Web : Activée (cliquer pour désactiver)",
     webSearchOffTitle: "Recherche Web : Désactivée (cliquer pour activer)",
     webSearchBadge: "Recherche Web : Activée",
+    proactiveOnTitle: "Interactions autonomes : Activées (cliquer pour désactiver)",
+    proactiveOffTitle: "Interactions autonomes : Désactivées (cliquer pour activer)",
+    proactiveBadge: "Mode autonome : Activé",
     webSourcesLabel: "Sources",
     clearSourcesTitle: "Effacer les sources web",
     searchSuggestionsLabel: "Suggestions Google",
@@ -165,6 +171,9 @@ export const UI_COPY: Record<
     webSearchOnTitle: "Web Search: Enabled (click to disable)",
     webSearchOffTitle: "Web Search: Disabled (click to enable)",
     webSearchBadge: "Web Search: On",
+    proactiveOnTitle: "Autonomous mode: Enabled (click to disable)",
+    proactiveOffTitle: "Autonomous mode: Disabled (click to enable)",
+    proactiveBadge: "Autonomous: On",
     webSourcesLabel: "Sources",
     clearSourcesTitle: "Clear web sources",
     searchSuggestionsLabel: "Google suggestions",

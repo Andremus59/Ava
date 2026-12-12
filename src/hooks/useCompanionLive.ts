@@ -12,6 +12,7 @@ import type {
   CompanionMemoryData,
   CompanionMood,
   CompanionState,
+  ProactiveEvaluationResult,
   SearchEntryPointChip,
   TranscriptEntry,
   VoiceName,
@@ -28,7 +29,9 @@ import {
   buildLiveWsUrl,
   createDirectAiClient,
   directChatLiveTurn,
+  directEvaluateProactiveScreen,
   directPreviewVoice,
+  directSpeakProactiveText,
   directStreamChat,
   formatTransportError,
   formatWebSocketCloseDetail,
@@ -36,6 +39,7 @@ import {
   shouldUseDirectGeminiClient,
 } from "../utils/apiTransport";
 import { shouldTriggerWebSearch } from "../utils/clientWebSearch";
+import { buildLexicalVarietyInstruction } from "../utils/lexicalVariety";
 import {
   loadTranscripts,
   markLastExtractedMessageId,
@@ -67,6 +71,7 @@ interface UseCompanionLiveOptions {
   language: CompanionLanguage;
   companionName: string;
   webSearchEnabled: boolean;
+  proactiveModeEnabled: boolean;
   talkingHeadRef: RefObject<TalkingHeadHandle | null>;
   onInitialMemoryLoaded?: (memory: CompanionMemoryData) => void;
 }
@@ -113,8 +118,11 @@ function buildLiveInstructionWithRecentHistory(
   companionName: string,
   language: CompanionLanguage
 ): string {
+  const varietyCue = buildLexicalVarietyInstruction(transcripts, language);
   const recent = transcripts.slice(-10).filter((t) => t.text.trim());
-  if (recent.length === 0) return baseInstruction;
+  if (recent.length === 0) {
+    return `${baseInstruction}\n\n${varietyCue}`;
+  }
   const isEn = language === "en";
   const lines = recent.map(
     (t) =>
@@ -123,7 +131,7 @@ function buildLiveInstructionWithRecentHistory(
   const header = isEn
     ? "Recent ongoing conversation context (continue naturally from this):"
     : "Contexte récent de la conversation en cours (poursuis naturellement à partir de ces échanges) :";
-  return `${baseInstruction}\n\n${header}\n${lines.join("\n")}`;
+  return `${baseInstruction}\n\n${varietyCue}\n\n${header}\n${lines.join("\n")}`;
 }
 
 function uint8ArrayToBase64(bytes: Uint8Array): string {
@@ -206,12 +214,68 @@ async function waitForDecodedVideoFrame(
   });
 }
 
+const DIFF_W = 32;
+const DIFF_H = 18;
+const DIFF_BLOCKS_X = 8;
+const DIFF_BLOCKS_Y = 6;
+const PROACTIVE_EVAL_COOLDOWN_MS = 10_000;
+const PROACTIVE_SPEAK_COOLDOWN_MS = 35_000;
+const PROACTIVE_USER_QUIET_MS = 4_500;
+const PROACTIVE_FIRST_BREAK_MS = 25 * 60 * 1000;
+const PROACTIVE_REPEAT_BREAK_MS = 30 * 60 * 1000;
+
+function computeScreenVisualDelta(
+  prevRgba: Uint8ClampedArray,
+  currRgba: Uint8ClampedArray
+): { globalMad: number; changedBlocks: number } {
+  const pixelCount = DIFF_W * DIFF_H;
+  if (prevRgba.length !== currRgba.length || prevRgba.length < pixelCount * 4) {
+    return { globalMad: 0, changedBlocks: 0 };
+  }
+
+  let totalDiff = 0;
+  const blockW = DIFF_W / DIFF_BLOCKS_X;
+  const blockH = DIFF_H / DIFF_BLOCKS_Y;
+  const blockSums = new Float64Array(DIFF_BLOCKS_X * DIFF_BLOCKS_Y);
+  const blockCounts = new Uint16Array(DIFF_BLOCKS_X * DIFF_BLOCKS_Y);
+
+  for (let y = 0; y < DIFF_H; y++) {
+    const by = Math.min(DIFF_BLOCKS_Y - 1, Math.floor(y / blockH));
+    for (let x = 0; x < DIFF_W; x++) {
+      const bx = Math.min(DIFF_BLOCKS_X - 1, Math.floor(x / blockW));
+      const idx = (y * DIFF_W + x) * 4;
+      const d =
+        (Math.abs(currRgba[idx] - prevRgba[idx]) +
+          Math.abs(currRgba[idx + 1] - prevRgba[idx + 1]) +
+          Math.abs(currRgba[idx + 2] - prevRgba[idx + 2])) /
+        (3 * 255);
+      totalDiff += d;
+      const bIdx = by * DIFF_BLOCKS_X + bx;
+      blockSums[bIdx] += d;
+      blockCounts[bIdx]++;
+    }
+  }
+
+  let changedBlocks = 0;
+  for (let i = 0; i < blockSums.length; i++) {
+    if (blockCounts[i] > 0 && blockSums[i] / blockCounts[i] >= 0.085) {
+      changedBlocks++;
+    }
+  }
+
+  return {
+    globalMad: totalDiff / pixelCount,
+    changedBlocks,
+  };
+}
+
 export function useCompanionLive({
   systemInstruction,
   voice,
   language,
   companionName,
   webSearchEnabled,
+  proactiveModeEnabled,
   talkingHeadRef,
   onInitialMemoryLoaded,
 }: UseCompanionLiveOptions) {
@@ -259,6 +323,8 @@ export function useCompanionLive({
   const prevLanguageRef = useRef(language);
   const companionNameRef = useRef(companionName);
   const webSearchEnabledRef = useRef(webSearchEnabled);
+  const proactiveModeEnabledRef = useRef(proactiveModeEnabled);
+  const prevProactiveModeRef = useRef(proactiveModeEnabled);
   const transcriptsRef = useRef<TranscriptEntry[]>(transcripts);
 
   // TalkingHead audio playback sync refs
@@ -270,7 +336,9 @@ export function useCompanionLive({
   const screenTimerRef = useRef<number | null>(null);
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
   const screenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const diffCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const latestScreenFrameRef = useRef<string | null>(null);
+  const isWatchingScreenRef = useRef(false);
   const isCapturingFrameRef = useRef(false);
   const lastSentFrameSigRef = useRef<{ sig: string; sentAt: number } | null>(
     null
@@ -278,6 +346,24 @@ export function useCompanionLive({
   const lastPreviewSigRef = useRef<string | null>(null);
   const screenPreviewObjectUrlRef = useRef<string | null>(null);
   const previewRevokeTimersRef = useRef<Set<number>>(new Set());
+
+  // Autonomous proactive triggers refs
+  const lastDiffPixelsRef = useRef<Uint8ClampedArray | null>(null);
+  const lastEvaluatedPixelsRef = useRef<Uint8ClampedArray | null>(null);
+  const pendingTransitionStartAtRef = useRef<number | null>(null);
+  const visualTransitionReadyRef = useRef(false);
+  const lastProactiveEvalAtRef = useRef(0);
+  const lastProactiveSpokenAtRef = useRef(0);
+  const lastUserActivityAtRef = useRef(Date.now());
+  const proactiveWorkStartAtRef = useRef(0);
+  const lastBreakReminderAtRef = useRef<number | null>(null);
+  const previousScreenSummaryRef = useRef("");
+  const recentProactiveMessagesRef = useRef<string[]>([]);
+  const proactiveInFlightRef = useRef(false);
+  const proactiveAbortRef = useRef<AbortController | null>(null);
+  const knownWindowNamesRef = useRef<Set<string> | null>(null);
+  const pendingWindowContextRef = useRef<string | null>(null);
+  const lastWindowPollAtRef = useRef(0);
 
   // Transcript streaming accumulators & active request abort controllers
   const pendingInputTextRef = useRef("");
@@ -339,6 +425,29 @@ export function useCompanionLive({
       }
     }
   }, [webSearchEnabled]);
+
+  useEffect(() => {
+    proactiveModeEnabledRef.current = proactiveModeEnabled;
+    if (proactiveModeEnabled) {
+      if (proactiveWorkStartAtRef.current === 0) {
+        proactiveWorkStartAtRef.current = Date.now();
+      }
+      lastEvaluatedPixelsRef.current = lastDiffPixelsRef.current
+        ? new Uint8ClampedArray(lastDiffPixelsRef.current)
+        : null;
+      pendingTransitionStartAtRef.current = null;
+      visualTransitionReadyRef.current = false;
+    } else {
+      proactiveAbortRef.current?.abort();
+      proactiveAbortRef.current = null;
+      proactiveWorkStartAtRef.current = 0;
+      lastBreakReminderAtRef.current = null;
+      pendingTransitionStartAtRef.current = null;
+      visualTransitionReadyRef.current = false;
+      knownWindowNamesRef.current = null;
+      pendingWindowContextRef.current = null;
+    }
+  }, [proactiveModeEnabled]);
 
   useEffect(() => {
     isMicMutedRef.current = isMicMuted;
@@ -429,7 +538,13 @@ export function useCompanionLive({
         text: cleaned,
         timestamp: Date.now(),
       };
-      setTranscripts((prev) => [...prev.slice(-49), entry]);
+      const nextImmediate = [...transcriptsRef.current, entry].slice(-40);
+      transcriptsRef.current = nextImmediate;
+      setTranscripts((prev) => {
+        const next = [...prev, entry].slice(-40);
+        transcriptsRef.current = next;
+        return next;
+      });
     },
     []
   );
@@ -619,6 +734,59 @@ export function useCompanionLive({
 
         latestScreenFrameRef.current = base64;
 
+        // Track 32x18 visual delta for autonomous proactive triggers
+        if (proactiveModeEnabledRef.current) {
+          let diffCvs = diffCanvasRef.current;
+          if (!diffCvs) {
+            diffCvs = document.createElement("canvas");
+            diffCvs.width = DIFF_W;
+            diffCvs.height = DIFF_H;
+            diffCanvasRef.current = diffCvs;
+          }
+          const dCtx = diffCvs.getContext("2d", { willReadFrequently: true });
+          if (dCtx) {
+            dCtx.drawImage(cvs, 0, 0, DIFF_W, DIFF_H);
+            const currPixels = new Uint8ClampedArray(
+              dCtx.getImageData(0, 0, DIFF_W, DIFF_H).data
+            );
+            const nowMs = Date.now();
+            const baselinePixels = lastEvaluatedPixelsRef.current;
+            const prevFramePixels = lastDiffPixelsRef.current;
+
+            if (!baselinePixels) {
+              lastEvaluatedPixelsRef.current = new Uint8ClampedArray(currPixels);
+              pendingTransitionStartAtRef.current = null;
+              visualTransitionReadyRef.current = false;
+            } else {
+              const netDelta = computeScreenVisualDelta(
+                baselinePixels,
+                currPixels
+              );
+              if (netDelta.globalMad >= 0.048 || netDelta.changedBlocks >= 2) {
+                if (pendingTransitionStartAtRef.current === null) {
+                  pendingTransitionStartAtRef.current = nowMs;
+                  visualTransitionReadyRef.current = false;
+                } else {
+                  const elapsed = nowMs - pendingTransitionStartAtRef.current;
+                  const frameDelta = prevFramePixels
+                    ? computeScreenVisualDelta(prevFramePixels, currPixels)
+                    : { globalMad: 0, changedBlocks: 0 };
+                  if (
+                    elapsed >= 850 &&
+                    (frameDelta.globalMad < 0.045 || elapsed >= 1800)
+                  ) {
+                    visualTransitionReadyRef.current = true;
+                  }
+                }
+              } else {
+                pendingTransitionStartAtRef.current = null;
+                visualTransitionReadyRef.current = false;
+              }
+            }
+            lastDiffPixelsRef.current = currPixels;
+          }
+        }
+
         const sig = computeFrameSignature(base64);
         if (
           sig !== lastPreviewSigRef.current ||
@@ -708,6 +876,8 @@ export function useCompanionLive({
     manualLiveStopRef.current = true;
     chatAbortRef.current?.abort();
     chatAbortRef.current = null;
+    proactiveAbortRef.current?.abort();
+    proactiveAbortRef.current = null;
     ttsAbortRef.current?.abort();
     ttsAbortRef.current = null;
     previewAbortRef.current?.abort();
@@ -879,6 +1049,8 @@ export function useCompanionLive({
     };
 
     const handleInputTranscript = (txt: string) => {
+      lastUserActivityAtRef.current = Date.now();
+      proactiveAbortRef.current?.abort();
       if (!pendingInputTextRef.current.trim()) {
         setResponseTurnId((id) => id + 1);
         setLiveSources([]);
@@ -933,6 +1105,34 @@ export function useCompanionLive({
       talkingHeadRef.current?.notifyStreamEnd();
       isThinkingRef.current = false;
       flushPendingTranscripts();
+
+      // Refresh lexical anti-repetition cue mid-session so the model avoids repeating recent turns
+      const refreshedInstruction = buildLiveInstructionWithRecentHistory(
+        systemInstructionRef.current,
+        transcriptsRef.current,
+        companionNameRef.current,
+        languageRef.current
+      );
+      if (directLiveSessionRef.current) {
+        try {
+          directLiveSessionRef.current.sendContextUpdate({
+            systemInstruction: refreshedInstruction,
+          });
+        } catch {
+          // Ignore if session is closing or context update unsupported
+        }
+      } else if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(
+            JSON.stringify({
+              type: "updateInstruction",
+              systemInstruction: refreshedInstruction,
+            })
+          );
+        } catch {
+          // Ignore
+        }
+      }
     };
 
     // 2A. Standalone Electron file:// mode (no backend URL): direct @google/genai Live session
@@ -941,8 +1141,12 @@ export function useCompanionLive({
         const liveAi = createDirectAiClient(true);
         let ready = false;
         let useSearchTool = webSearchEnabledRef.current;
+        let useNativeProactivity = proactiveModeEnabledRef.current;
 
-        const connectDirect = async (withTool: boolean) => {
+        const connectDirect = async (
+          withTool: boolean,
+          withProactivity: boolean
+        ) => {
           const session = await liveAi.live.connect({
             model: "gemini-4-live",
             config: {
@@ -954,6 +1158,9 @@ export function useCompanionLive({
               },
               inputAudioTranscription: {},
               outputAudioTranscription: {},
+              ...(withProactivity
+                ? { proactivity: { proactiveAudio: true, proactiveVideo: true } }
+                : {}),
               ...(withTool
                 ? { tools: [{ functionDeclarations: [CLIENT_SEARCH_WEB_TOOL] }] }
                 : {}),
@@ -1080,11 +1287,22 @@ export function useCompanionLive({
 
         let session;
         try {
-          session = await connectDirect(useSearchTool);
+          session = await connectDirect(useSearchTool, useNativeProactivity);
         } catch (firstErr) {
-          if (useSearchTool) {
+          const firstMsg = (
+            firstErr instanceof Error ? firstErr.message : String(firstErr || "")
+          ).toLowerCase();
+          if (
+            useNativeProactivity &&
+            (firstMsg.includes("proactiv") ||
+              firstMsg.includes("invalid_argument") ||
+              firstMsg.includes("1007"))
+          ) {
+            useNativeProactivity = false;
+            session = await connectDirect(useSearchTool, false);
+          } else if (useSearchTool) {
             useSearchTool = false;
-            session = await connectDirect(false);
+            session = await connectDirect(false, useNativeProactivity);
             const reasonDetail = formatTransportError(
               firstErr,
               languageRef.current,
@@ -1161,6 +1379,7 @@ export function useCompanionLive({
           voiceName: voiceRef.current,
           language: languageRef.current,
           webSearchEnabled: webSearchEnabledRef.current,
+          proactiveModeEnabled: proactiveModeEnabledRef.current,
         })
       );
     };
@@ -1333,10 +1552,17 @@ export function useCompanionLive({
       }
     }
     screenCanvasRef.current = null;
+    diffCanvasRef.current = null;
+    lastDiffPixelsRef.current = null;
+    lastEvaluatedPixelsRef.current = null;
+    pendingTransitionStartAtRef.current = null;
+    visualTransitionReadyRef.current = false;
+    previousScreenSummaryRef.current = "";
     isCapturingFrameRef.current = false;
     latestScreenFrameRef.current = null;
     lastSentFrameSigRef.current = null;
     lastPreviewSigRef.current = null;
+    isWatchingScreenRef.current = false;
 
     for (const timerId of previewRevokeTimersRef.current) {
       window.clearTimeout(timerId);
@@ -1394,7 +1620,7 @@ export function useCompanionLive({
         };
       }
 
-      // Keep <video> attached in DOM (off-screen) so Chromium/Windows does not freeze decoding
+      // Keep <video> inside viewport bounds (1x1px, 0.001 opacity) so Windows Chromium/D3D11 never throttles decoding when unfocused
       const videoEl = document.createElement("video");
       videoEl.muted = true;
       videoEl.playsInline = true;
@@ -1402,11 +1628,12 @@ export function useCompanionLive({
       videoEl.tabIndex = -1;
       videoEl.setAttribute("aria-hidden", "true");
       videoEl.style.position = "fixed";
-      videoEl.style.left = "-9999px";
+      videoEl.style.left = "0px";
       videoEl.style.top = "0px";
-      videoEl.style.width = "2px";
-      videoEl.style.height = "2px";
+      videoEl.style.width = "1px";
+      videoEl.style.height = "1px";
       videoEl.style.opacity = "0.001";
+      videoEl.style.zIndex = "-1";
       videoEl.style.pointerEvents = "none";
       document.body.appendChild(videoEl);
       videoEl.srcObject = stream;
@@ -1434,6 +1661,7 @@ export function useCompanionLive({
           }
         });
       }, 1050);
+      isWatchingScreenRef.current = true;
       setIsWatchingScreen(true);
     } catch (err) {
       const name = err instanceof DOMException ? err.name : "";
@@ -1468,6 +1696,10 @@ export function useCompanionLive({
     async (rawText: string) => {
       const text = rawText.trim();
       if (!text) return;
+
+      lastUserActivityAtRef.current = Date.now();
+      proactiveAbortRef.current?.abort();
+      proactiveAbortRef.current = null;
 
       setErrorMessage(null);
       setWebSearchNotice(null);
@@ -1557,6 +1789,10 @@ export function useCompanionLive({
             role: t.role === "companion" ? "model" : "user",
             text: t.text,
           }));
+        const turnSystemInstruction = `${systemInstructionRef.current}\n\n${buildLexicalVarietyInstruction(
+          transcriptsRef.current,
+          languageRef.current
+        )}`;
 
         if (shouldUseDirectGeminiClient()) {
           if (speakTextRepliesRef.current) {
@@ -1565,7 +1801,7 @@ export function useCompanionLive({
             const directRes = await directChatLiveTurn({
               message: text,
               history,
-              systemInstruction: systemInstructionRef.current,
+              systemInstruction: turnSystemInstruction,
               screenImageBase64: freshFrame || undefined,
               voiceName: voiceRef.current,
               language: languageRef.current,
@@ -1618,7 +1854,7 @@ export function useCompanionLive({
             const directRes = await directStreamChat({
               message: text,
               history,
-              systemInstruction: systemInstructionRef.current,
+              systemInstruction: turnSystemInstruction,
               screenImageBase64: freshFrame || undefined,
               language: languageRef.current,
               webSearchEnabled: webSearchEnabledRef.current,
@@ -1668,7 +1904,7 @@ export function useCompanionLive({
             body: JSON.stringify({
               message: text,
               history,
-              systemInstruction: systemInstructionRef.current,
+              systemInstruction: turnSystemInstruction,
               screenImageBase64: freshFrame || undefined,
               voiceName: voiceRef.current,
               language: languageRef.current,
@@ -1789,7 +2025,7 @@ export function useCompanionLive({
             body: JSON.stringify({
               message: text,
               history,
-              systemInstruction: systemInstructionRef.current,
+              systemInstruction: turnSystemInstruction,
               screenImageBase64: freshFrame || undefined,
               language: languageRef.current,
               webSearchEnabled: webSearchEnabledRef.current,
@@ -2079,21 +2315,564 @@ export function useCompanionLive({
     setWebSearchNotice(null);
   }, []);
 
-  // Automatically reconnect active Gemini Live session if spoken language or voice switches mid-call
+  const deliverProactiveUtterance = useCallback(
+    async (rawMessage: string, moodHint?: CompanionMood, frame?: string | null) => {
+      const { cleanText, mood } = parseAndStripEmotionTags(rawMessage);
+      const finalText = cleanText.trim();
+      if (!finalText) return;
+      if (!proactiveModeEnabledRef.current) return;
+
+      lastProactiveSpokenAtRef.current = Date.now();
+      recentProactiveMessagesRef.current = [
+        ...recentProactiveMessagesRef.current.slice(-5),
+        finalText,
+      ];
+
+      // 1. If a Gemini Live voice call is active, let the live model deliver the reaction naturally
+      if (
+        isLiveConnectedRef.current &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN
+      ) {
+        if (frame) {
+          sendVideoFrameIfConnected(frame, true);
+        }
+        const cue =
+          languageRef.current === "en"
+            ? `[Autonomous proactive trigger — user has not spoken. Naturally say something like this in 1-2 warm sentences]: ${finalText}`
+            : `[Déclencheur autonome — l'utilisateur n'a pas parlé. Exprime naturellement cette remarque en 1 à 2 phrases chaleureuses] : ${finalText}`;
+        wsRef.current.send(JSON.stringify({ type: "text", text: cue }));
+        return;
+      }
+
+      if (isLiveConnectedRef.current && directLiveSessionRef.current) {
+        if (frame) {
+          sendVideoFrameIfConnected(frame, true);
+        }
+        const cue =
+          languageRef.current === "en"
+            ? `[Autonomous proactive trigger — user has not spoken. Naturally say something like this in 1-2 warm sentences]: ${finalText}`
+            : `[Déclencheur autonome — l'utilisateur n'a pas parlé. Exprime naturellement cette remarque en 1 à 2 phrases chaleureuses] : ${finalText}`;
+        directLiveSessionRef.current.sendRealtimeInput({ text: cue });
+        return;
+      }
+
+      // 2. Outside an active voice call, display subtitle + transcript & speak via neural voice if unmuted
+      proactiveAbortRef.current?.abort();
+      const abort = new AbortController();
+      proactiveAbortRef.current = abort;
+
+      if (moodHint || mood) {
+        setAiMood(mood || moodHint || "smile");
+      }
+      setResponseTurnId((id) => id + 1);
+      appendTranscript("companion", finalText);
+      setLiveSubtitle({
+        speaker: "companion",
+        text: finalText,
+        updatedAt: Date.now(),
+      });
+
+      if (!speakTextRepliesRef.current) return;
+
+      try {
+        let chunks = 0;
+        if (shouldUseDirectGeminiClient()) {
+          await directSpeakProactiveText({
+            message: finalText,
+            voiceName: voiceRef.current,
+            language: languageRef.current,
+            systemInstruction: systemInstructionRef.current,
+            signal: abort.signal,
+            onPcmBase64: async (pcm) => {
+              chunks++;
+              await streamPcmChunkToAvatar(pcm);
+            },
+          });
+        } else {
+          const res = await fetch(buildApiUrl("/api/proactive/speak"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: abort.signal,
+            body: JSON.stringify({
+              message: finalText,
+              voiceName: voiceRef.current,
+              language: languageRef.current,
+              systemInstruction: systemInstructionRef.current,
+            }),
+          });
+          if (res.ok && res.body) {
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split("\n");
+              buffer = lines.pop() ?? "";
+              for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed.startsWith("data:")) continue;
+                const jsonPart = trimmed.slice(5).trim();
+                if (!jsonPart) continue;
+                const payload = JSON.parse(jsonPart) as { pcmBase64?: string };
+                if (payload.pcmBase64 && !abort.signal.aborted) {
+                  chunks++;
+                  await streamPcmChunkToAvatar(payload.pcmBase64);
+                }
+              }
+            }
+          }
+        }
+        if (chunks > 0 && !abort.signal.aborted) {
+          talkingHeadRef.current?.notifyStreamEnd();
+        }
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === "AbortError")) {
+          console.warn("[Ava Proactif] Échec audio autonome :", err);
+        }
+      } finally {
+        if (proactiveAbortRef.current === abort) {
+          proactiveAbortRef.current = null;
+        }
+      }
+    },
+    [
+      appendTranscript,
+      sendVideoFrameIfConnected,
+      streamPcmChunkToAvatar,
+      talkingHeadRef,
+    ]
+  );
+
+  const triggerAutonomousBreakReminder = useCallback(
+    async (elapsedMinutes: number, frame: string | null) => {
+      if (!proactiveModeEnabledRef.current) return;
+      const isEn = languageRef.current === "en";
+      const prompt = isEn
+        ? `[AUTONOMOUS BREAK SUGGESTION] The user has been working continuously for about ${elapsedMinutes} minutes. Warmly and naturally suggest taking a short break (stretch, drink water, rest eyes) in 1-2 short sentences.`
+        : `[SUGGESTION DE PAUSE AUTONOME] L'utilisateur travaille en continu depuis environ ${elapsedMinutes} minutes. Suggère-lui chaleureusement et naturellement de faire une courte pause (s'étirer, boire un verre d'eau, reposer ses yeux) en 1 à 2 phrases courtes.`;
+
+      lastProactiveSpokenAtRef.current = Date.now();
+
+      if (
+        isLiveConnectedRef.current &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN
+      ) {
+        if (frame) sendVideoFrameIfConnected(frame, true);
+        wsRef.current.send(JSON.stringify({ type: "text", text: prompt }));
+        return;
+      }
+
+      if (isLiveConnectedRef.current && directLiveSessionRef.current) {
+        if (frame) sendVideoFrameIfConnected(frame, true);
+        directLiveSessionRef.current.sendRealtimeInput({ text: prompt });
+        return;
+      }
+
+      proactiveAbortRef.current?.abort();
+      const abort = new AbortController();
+      proactiveAbortRef.current = abort;
+
+      try {
+        const history: Array<{ role: "user" | "model"; text: string }> =
+          transcriptsRef.current.slice(-8).map((t) => ({
+            role: t.role === "companion" ? "model" : "user",
+            text: t.text,
+          }));
+        const proactiveSystemInstruction = `${systemInstructionRef.current}\n\n${buildLexicalVarietyInstruction(
+          transcriptsRef.current,
+          languageRef.current
+        )}`;
+        let rawReply = "";
+        let audioChunks = 0;
+
+        if (shouldUseDirectGeminiClient()) {
+          if (speakTextRepliesRef.current) {
+            const directRes = await directChatLiveTurn({
+              message: prompt,
+              history,
+              systemInstruction: proactiveSystemInstruction,
+              screenImageBase64: frame || undefined,
+              voiceName: voiceRef.current,
+              language: languageRef.current,
+              webSearchEnabled: false,
+              isProactive: true,
+              signal: abort.signal,
+              onPcmBase64: async (pcm) => {
+                audioChunks++;
+                await streamPcmChunkToAvatar(pcm);
+              },
+              onTranscriptDelta: (delta) => {
+                if (!rawReply) setResponseTurnId((id) => id + 1);
+                rawReply += delta;
+                const { cleanText, mood } = parseAndStripEmotionTags(rawReply);
+                if (mood) setAiMood(mood);
+                if (cleanText) {
+                  setLiveSubtitle({
+                    speaker: "companion",
+                    text: cleanText,
+                    updatedAt: Date.now(),
+                  });
+                }
+              },
+            });
+            if (audioChunks > 0 && !abort.signal.aborted) {
+              talkingHeadRef.current?.notifyStreamEnd();
+            }
+            rawReply = directRes.text || rawReply;
+          } else {
+            const directRes = await directStreamChat({
+              message: prompt,
+              history,
+              systemInstruction: proactiveSystemInstruction,
+              screenImageBase64: frame || undefined,
+              language: languageRef.current,
+              webSearchEnabled: false,
+              isProactive: true,
+              signal: abort.signal,
+              onChunk: (piece) => {
+                if (!rawReply) setResponseTurnId((id) => id + 1);
+                rawReply += piece;
+                const { cleanText, mood } = parseAndStripEmotionTags(rawReply);
+                if (mood) setAiMood(mood);
+                if (cleanText) {
+                  setLiveSubtitle({
+                    speaker: "companion",
+                    text: cleanText,
+                    updatedAt: Date.now(),
+                  });
+                }
+              },
+            });
+            rawReply = directRes.text || rawReply;
+          }
+        } else if (speakTextRepliesRef.current) {
+          const res = await fetch(buildApiUrl("/api/chat-live"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: abort.signal,
+            body: JSON.stringify({
+              message: prompt,
+              history,
+              systemInstruction: proactiveSystemInstruction,
+              screenImageBase64: frame || undefined,
+              voiceName: voiceRef.current,
+              language: languageRef.current,
+              webSearchEnabled: false,
+              isProactive: true,
+            }),
+          });
+          if (res.ok && res.body) {
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split("\n");
+              buffer = lines.pop() ?? "";
+              for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed.startsWith("data:")) continue;
+                const jsonPart = trimmed.slice(5).trim();
+                if (!jsonPart) continue;
+                const payload = JSON.parse(jsonPart) as {
+                  pcmBase64?: string;
+                  transcriptDelta?: string;
+                  done?: boolean;
+                  text?: string;
+                };
+                if (payload.pcmBase64 && !abort.signal.aborted) {
+                  audioChunks++;
+                  await streamPcmChunkToAvatar(payload.pcmBase64);
+                }
+                if (payload.transcriptDelta && !abort.signal.aborted) {
+                  if (!rawReply) setResponseTurnId((id) => id + 1);
+                  rawReply += payload.transcriptDelta;
+                  const { cleanText, mood } = parseAndStripEmotionTags(rawReply);
+                  if (mood) setAiMood(mood);
+                  if (cleanText) {
+                    setLiveSubtitle({
+                      speaker: "companion",
+                      text: cleanText,
+                      updatedAt: Date.now(),
+                    });
+                  }
+                }
+                if (payload.done && typeof payload.text === "string" && payload.text) {
+                  rawReply = payload.text;
+                }
+              }
+            }
+            if (audioChunks > 0 && !abort.signal.aborted) {
+              talkingHeadRef.current?.notifyStreamEnd();
+            }
+          }
+        } else {
+          const res = await fetch(buildApiUrl("/api/chat"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: abort.signal,
+            body: JSON.stringify({
+              message: prompt,
+              history,
+              systemInstruction: proactiveSystemInstruction,
+              screenImageBase64: frame || undefined,
+              language: languageRef.current,
+              webSearchEnabled: false,
+              isProactive: true,
+              stream: false,
+            }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { text?: string };
+            rawReply = data.text || "";
+          }
+        }
+
+        const { cleanText: reply, mood } = parseAndStripEmotionTags(rawReply);
+        if (mood) setAiMood(mood);
+        if (reply && !abort.signal.aborted) {
+          recentProactiveMessagesRef.current = [
+            ...recentProactiveMessagesRef.current.slice(-5),
+            reply,
+          ];
+          appendTranscript("companion", reply);
+          setLiveSubtitle({
+            speaker: "companion",
+            text: reply,
+            updatedAt: Date.now(),
+          });
+        }
+      } catch {
+        // Silent background safeguard
+      } finally {
+        if (proactiveAbortRef.current === abort) {
+          proactiveAbortRef.current = null;
+        }
+      }
+    },
+    [
+      appendTranscript,
+      sendVideoFrameIfConnected,
+      streamPcmChunkToAvatar,
+      talkingHeadRef,
+    ]
+  );
+
+  // Autonomous proactive trigger loop (break reminders + Windows open-window & visual screen detection)
+  useEffect(() => {
+    if (!proactiveModeEnabled) return;
+
+    const timerId = window.setInterval(() => {
+      if (!proactiveModeEnabledRef.current) return;
+      if (proactiveInFlightRef.current) return;
+      if (
+        isConnecting ||
+        isThinkingRef.current ||
+        headSpeakingRef.current ||
+        playerRef.current?.isPlaying() ||
+        chatAbortRef.current ||
+        previewAbortRef.current ||
+        proactiveAbortRef.current ||
+        pendingInputTextRef.current.trim().length > 0
+      ) {
+        return;
+      }
+
+      const now = Date.now();
+
+      // Poll open desktop windows in Electron (catches app launches & web-publish title changes even across monitors)
+      const getWinSnapshot = window.electronAPI?.getOpenWindowsSnapshot;
+      if (getWinSnapshot && now - lastWindowPollAtRef.current >= 2800) {
+        lastWindowPollAtRef.current = now;
+        void getWinSnapshot()
+          .then((snap) => {
+            if (!proactiveModeEnabledRef.current || !snap?.ok || !Array.isArray(snap.windows)) {
+              return;
+            }
+            const currNames = snap.windows.map((w) => w.name).filter(Boolean);
+            const currSet = new Set(currNames);
+            if (!knownWindowNamesRef.current) {
+              knownWindowNamesRef.current = currSet;
+              return;
+            }
+            const added = currNames.filter((n) => !knownWindowNamesRef.current!.has(n));
+            knownWindowNamesRef.current = currSet;
+            if (added.length > 0) {
+              pendingWindowContextRef.current = `New/changed windows: ${added.slice(0, 4).join(" | ")} (all open: ${currNames.slice(0, 6).join(", ")})`;
+            }
+          })
+          .catch(() => undefined);
+      }
+
+      if (now - lastUserActivityAtRef.current < PROACTIVE_USER_QUIET_MS) {
+        return;
+      }
+      if (now - lastProactiveSpokenAtRef.current < PROACTIVE_SPEAK_COOLDOWN_MS) {
+        return;
+      }
+
+      const breakOrigin =
+        lastBreakReminderAtRef.current ?? proactiveWorkStartAtRef.current;
+      const breakThreshold = lastBreakReminderAtRef.current
+        ? PROACTIVE_REPEAT_BREAK_MS
+        : PROACTIVE_FIRST_BREAK_MS;
+
+      if (breakOrigin > 0 && now - breakOrigin >= breakThreshold) {
+        proactiveInFlightRef.current = true;
+        lastBreakReminderAtRef.current = now;
+        const elapsedMinutes = Math.max(
+          25,
+          Math.round((now - proactiveWorkStartAtRef.current) / 60000)
+        );
+        void (async () => {
+          try {
+            const frame =
+              (screenVideoRef.current
+                ? await captureScreenFrameAsync({ force: true })
+                : null) || latestScreenFrameRef.current;
+            await triggerAutonomousBreakReminder(elapsedMinutes, frame);
+          } finally {
+            proactiveInFlightRef.current = false;
+          }
+        })();
+        return;
+      }
+
+      const hasVisualChange =
+        isWatchingScreenRef.current && visualTransitionReadyRef.current;
+      const hasWindowChange = Boolean(pendingWindowContextRef.current);
+
+      if (
+        (hasVisualChange || hasWindowChange) &&
+        now - lastProactiveEvalAtRef.current >= PROACTIVE_EVAL_COOLDOWN_MS
+      ) {
+        proactiveInFlightRef.current = true;
+        visualTransitionReadyRef.current = false;
+        pendingTransitionStartAtRef.current = null;
+        lastProactiveEvalAtRef.current = now;
+
+        const windowContextSnapshot = pendingWindowContextRef.current || "";
+        pendingWindowContextRef.current = null;
+        const candidateDiffPixels = lastDiffPixelsRef.current
+          ? new Uint8ClampedArray(lastDiffPixelsRef.current)
+          : null;
+
+        void (async () => {
+          try {
+            const frame =
+              (screenVideoRef.current
+                ? await captureScreenFrameAsync({ force: true })
+                : null) || latestScreenFrameRef.current;
+            if ((!frame && !windowContextSnapshot) || !proactiveModeEnabledRef.current) {
+              return;
+            }
+
+            let evaluation: ProactiveEvaluationResult;
+            if (shouldUseDirectGeminiClient()) {
+              evaluation = await directEvaluateProactiveScreen({
+                screenImageBase64: frame || undefined,
+                windowContext: windowContextSnapshot || undefined,
+                previousScreenSummary: previousScreenSummaryRef.current,
+                recentProactiveMessages: recentProactiveMessagesRef.current,
+                companionName: companionNameRef.current,
+                language: languageRef.current,
+                systemInstruction: systemInstructionRef.current,
+              });
+            } else {
+              const res = await fetch(buildApiUrl("/api/proactive/evaluate"), {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  screenImageBase64: frame || undefined,
+                  windowContext: windowContextSnapshot || undefined,
+                  previousScreenSummary: previousScreenSummaryRef.current,
+                  recentProactiveMessages: recentProactiveMessagesRef.current,
+                  companionName: companionNameRef.current,
+                  language: languageRef.current,
+                  systemInstruction: systemInstructionRef.current,
+                }),
+              });
+              if (!res.ok) {
+                console.warn("[Ava Proactif] Réponse serveur non-OK:", res.status);
+                return;
+              }
+              evaluation = (await res.json()) as ProactiveEvaluationResult;
+            }
+
+            if (candidateDiffPixels) {
+              lastEvaluatedPixelsRef.current = candidateDiffPixels;
+            }
+            if (evaluation.screenSummary) {
+              previousScreenSummaryRef.current = evaluation.screenSummary;
+            }
+
+            if (
+              evaluation.shouldSpeak &&
+              evaluation.message &&
+              proactiveModeEnabledRef.current &&
+              !isThinkingRef.current &&
+              !headSpeakingRef.current &&
+              !playerRef.current?.isPlaying() &&
+              !chatAbortRef.current &&
+              Date.now() - lastUserActivityAtRef.current >=
+                PROACTIVE_USER_QUIET_MS
+            ) {
+              await deliverProactiveUtterance(
+                evaluation.message,
+                evaluation.mood,
+                frame
+              );
+            }
+          } catch (err) {
+            console.warn("[Ava Proactif] Échec analyse proactive :", err);
+            // Restore pending window context on transient failure so it can retry after cooldown
+            if (windowContextSnapshot && !pendingWindowContextRef.current) {
+              pendingWindowContextRef.current = windowContextSnapshot;
+            }
+          } finally {
+            proactiveInFlightRef.current = false;
+          }
+        })();
+      }
+    }, 2000);
+
+    return () => window.clearInterval(timerId);
+  }, [
+    captureScreenFrameAsync,
+    deliverProactiveUtterance,
+    isConnecting,
+    proactiveModeEnabled,
+    triggerAutonomousBreakReminder,
+  ]);
+
+  // Automatically reconnect active Gemini Live session if language, voice, or autonomous mode switches mid-call
   useEffect(() => {
     const langChanged = prevLanguageRef.current !== language;
     const voiceChanged = prevVoiceRef.current !== voice;
+    const proactiveChanged = prevProactiveModeRef.current !== proactiveModeEnabled;
     prevLanguageRef.current = language;
     prevVoiceRef.current = voice;
+    prevProactiveModeRef.current = proactiveModeEnabled;
 
-    if ((!langChanged && !voiceChanged) || !isLiveConnectedRef.current) return;
+    if (
+      (!langChanged && !voiceChanged && !proactiveChanged) ||
+      !isLiveConnectedRef.current
+    ) {
+      return;
+    }
 
     stopLiveSession();
     const timer = window.setTimeout(() => {
       void startLiveSession();
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [language, voice, startLiveSession, stopLiveSession]);
+  }, [language, voice, proactiveModeEnabled, startLiveSession, stopLiveSession]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -2129,6 +2908,7 @@ export function useCompanionLive({
     sendTextMessage,
     previewVoice,
     previewingVoice,
+    startScreenShare,
     toggleScreenShare,
     stopScreenShare,
     clearTranscripts,

@@ -129,6 +129,7 @@ export const DEFAULT_SETTINGS: CompanionSettings = {
   language: "fr",
   voice: DEFAULT_VOICE_FR,
   webSearchEnabled: false,
+  proactiveModeEnabled: false,
   personality: {
     humor: 55,
     warmth: 75,
@@ -233,6 +234,11 @@ ${customNotes ? `- Additional notes: ${customNotes}` : ""}
 3D Facial Expressions:
 - In text replies (or when shifting tone), you may start your reply with a subtle mood tag from: [mood:neutral], [mood:smile], [mood:thinking], [mood:surprised], [mood:teasing], [mood:listening]. Never speak or explain this tag.
 
+Lexical Range & Anti-Repetition:
+- Actively vary your vocabulary, idioms, verbs, and sentence openings on every turn.
+- Never repeat stock AI companion clichés or filler openers (e.g., "That's great!", "Awesome!", "Feel free to", "I'm here for you", "Good luck!", "Great question!", "Oh,", "Ah,").
+- Never echo the user's phrasing back as a preamble, and avoid starting two consecutive replies with the same word or grammatical structure. Use vivid, precise, everyday language instead of generic praise.
+
 Screen Awareness:
 - When screen images are shared with you, you directly observe what the user is doing on their computer. Comment or help proactively only when genuinely useful or requested.
 
@@ -241,6 +247,13 @@ Web Search:
       settings.webSearchEnabled
         ? "Live Web Search is ENABLED, but reserve it strictly for explicit web search requests or questions requiring live/external facts (weather, recent news, sports scores, current prices/rates, verifiable current facts). For any casual chat, personal/memory question, creative task, general advice, coding help, or screen observation, answer directly WITHOUT calling `search_web`. Never claim you lack internet access when web search is needed."
         : "Google Web Search is DISABLED. Answer strictly from your internal knowledge and current conversation context without claiming live web access."
+    }
+
+Autonomous Proactivity:
+- ${
+      settings.proactiveModeEnabled
+        ? "Autonomous mode is ENABLED. You are encouraged to initiate short, warm remarks (1-2 natural sentences) when you notice a clear screen milestone (launching a new app, publishing/uploading a video or item online) or when suggesting a gentle break after sustained work."
+        : "Autonomous mode is DISABLED. Only speak when addressed or explicitly triggered by the user."
     }
 
 Persistent User Memory:
@@ -307,6 +320,11 @@ ${customNotes ? `- Instructions complémentaires : ${customNotes}` : ""}
 Expressions faciales 3D :
 - En mode texte (et lorsque tu veux nuancer ton attitude), tu peux commencer ta réponse par une balise courte parmi : [humeur:neutre], [humeur:sourire], [humeur:réflexion], [humeur:surpris], [humeur:taquin], [humeur:écoute]. N'en parle jamais à voix haute et n'explique jamais cette balise.
 
+Richesse lexicale et anti-répétition :
+- Renouvelle activement ton vocabulaire, tes verbes, tes images et tes débuts de phrase à chaque intervention.
+- Bannir les formules toutes faites et tics d'assistant IA (ex. « C'est super ! », « Génial ! », « N'hésite pas », « Je suis là pour toi », « Bon courage ! », « Excellente question », « Belle initiative », « Avec plaisir », « Oh, », « Ah, »).
+- Ne reprends jamais en écho les mots exacts de l'utilisateur en guise d'introduction et ne commence jamais deux répliques consécutives de la même façon. Préfère des termes précis, expressifs et naturels aux adjectifs génériques.
+
 Vision d'écran :
 - Lorsque des images d'écran te sont transmises, tu observes directement ce que fait l'utilisateur sur son ordinateur. Commente ou aide de façon pertinente et proactive uniquement quand c'est utile ou demandé.
 
@@ -315,6 +333,13 @@ Recherche Web :
     settings.webSearchEnabled
       ? "La recherche Web en direct est ACTIVÉE, mais réserve-la strictement aux demandes explicites de recherche internet ou aux informations externes/temps réel (météo, actualités récentes, scores, cours/prix, faits vérifiables en direct). Pour toute discussion générale, créative, personnelle, liée à la mémoire ou à l'écran, réponds directement SANS appeler `search_web`. Ne dis jamais que tu n'as pas accès à Internet lorsqu'une vraie recherche est demandée."
       : "La recherche Google Web est DÉSACTIVÉE. Réponds uniquement à partir de tes connaissances internes et du contexte de la session sans prétendre consulter le web en direct."
+  }
+
+Initiatives autonomes :
+- ${
+    settings.proactiveModeEnabled
+      ? "Le mode autonome est ACTIVÉ. Tu es autorisée à prendre la parole spontanément (1 à 2 phrases courtes et naturelles) lors d'événements marquants à l'écran (ouverture d'une application, publication d'une vidéo ou d'un contenu sur le web) ou pour suggérer une courte pause après une longue session."
+      : "Le mode autonome est DÉSACTIVÉ. Réponds uniquement lorsque l'utilisateur s'adresse à toi."
   }
 
 Mémoire persistante sur l'utilisateur :
@@ -386,6 +411,7 @@ export function loadSettings(): CompanionSettings {
       language: resolvedLang,
       voice: resolvedVoice as CompanionSettings["voice"],
       webSearchEnabled: Boolean(parsed.webSearchEnabled),
+      proactiveModeEnabled: Boolean(parsed.proactiveModeEnabled),
       activeModelId: resolvedActiveModelId,
       customModelUrl: parsed.customModelUrl ?? DEFAULT_SETTINGS.customModelUrl,
       personality: {

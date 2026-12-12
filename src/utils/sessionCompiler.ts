@@ -118,7 +118,20 @@ export function buildLocalSessionSummaryText(
     .map((t) => t.text.replace(/\s+/g, " ").trim())
     .filter(Boolean);
 
-  if (userMessages.length === 0) return "";
+  if (userMessages.length === 0) {
+    const companionMessages = turns
+      .filter((t) => t.role === "companion")
+      .map((t) => t.text.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    if (companionMessages.length === 0) return "";
+    const preview = companionMessages
+      .slice(-3)
+      .map((msg) => (msg.length > 90 ? `${msg.slice(0, 87).trim()}...` : msg))
+      .join(" / ");
+    return language === "en"
+      ? `Autonomous observations by ${companionName} (${companionMessages.length} remark(s)): "${preview}".`
+      : `Observations autonomes de ${companionName} (${companionMessages.length} intervention(s)) : « ${preview} ».`;
+  }
 
   const preview = userMessages
     .slice(-4)
@@ -186,7 +199,7 @@ export function compileSessionLocally(params: {
     });
   }
 
-  const summary = buildLocalSessionSummaryText(
+  let summary = buildLocalSessionSummaryText(
     unextracted,
     params.companionName,
     params.language
@@ -199,6 +212,25 @@ export function compileSessionLocally(params: {
       ? params.memory.sessions.findIndex((s) => s.id === resolvedSessionId)
       : -1;
     if (targetIdx >= 0) {
+      const existingSummary = params.memory.sessions[targetIdx].summary;
+      const hasUserTurns = unextracted.some((t) => t.role === "user");
+      if (!hasUserTurns) {
+        const lastProactive = [...unextracted]
+          .reverse()
+          .find((t) => t.role === "companion")?.text;
+        const snippet = lastProactive
+          ? lastProactive.replace(/\s+/g, " ").trim().slice(0, 85)
+          : "";
+        if (snippet && !existingSummary.includes(snippet)) {
+          const note =
+            params.language === "en"
+              ? ` [Autonomous: "${snippet}"]`
+              : ` [Autonome : « ${snippet} »]`;
+          summary = `${existingSummary.slice(0, 220)}${note}`;
+        } else {
+          summary = existingSummary;
+        }
+      }
       nextSessions = params.memory.sessions.map((s, idx) =>
         idx === targetIdx ? { ...s, summary } : s
       );

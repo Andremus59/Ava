@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, Globe, X } from "lucide-react";
+import { AlertCircle, Globe, X, Zap } from "lucide-react";
 import {
   TalkingHeadAvatar,
   type TalkingHeadHandle,
@@ -223,6 +223,7 @@ export default function App() {
     sendTextMessage,
     previewVoice,
     previewingVoice,
+    startScreenShare,
     toggleScreenShare,
     stopScreenShare,
     clearTranscripts,
@@ -238,9 +239,32 @@ export default function App() {
     language: settings.language,
     companionName: settings.name,
     webSearchEnabled: settings.webSearchEnabled,
+    proactiveModeEnabled: settings.proactiveModeEnabled,
     talkingHeadRef,
     onInitialMemoryLoaded: handleInitialMemoryLoaded,
   });
+
+  // Automatically start screen observation when Autonomous Mode is turned on (or persisted on in Electron)
+  const isWatchingScreenRef = useRef(isWatchingScreen);
+  useEffect(() => {
+    isWatchingScreenRef.current = isWatchingScreen;
+  }, [isWatchingScreen]);
+
+  const prevProactiveForScreenRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    const prev = prevProactiveForScreenRef.current;
+    prevProactiveForScreenRef.current = settings.proactiveModeEnabled;
+
+    const isElectron =
+      typeof window !== "undefined" && Boolean(window.electronAPI);
+    const justEnabled = prev === false && settings.proactiveModeEnabled;
+    const enabledOnElectronMount =
+      prev === null && isElectron && settings.proactiveModeEnabled;
+
+    if ((justEnabled || enabledOnElectronMount) && !isWatchingScreenRef.current) {
+      void startScreenShare();
+    }
+  }, [settings.proactiveModeEnabled, startScreenShare]);
 
   // Keep latest refs so window close synchronously compiles & flushes to Electron/Server/localStorage
   const latestSettingsRef = useRef(settings);
@@ -545,21 +569,18 @@ export default function App() {
       });
 
       if (result.newFacts.length > 0 || result.sessionSummary.trim()) {
-        let resolvedSessionId = activeAutoSessionIdRef.current;
-        setMemory((prev) => {
-          const merged = mergeExtractedMemory(
-            prev,
-            result.newFacts,
-            result.sessionSummary,
-            { updateSessionId: activeAutoSessionIdRef.current }
-          );
-          resolvedSessionId = merged.sessionId;
-          return merged.next;
-        });
+        const merged = mergeExtractedMemory(
+          latestMemoryRef.current,
+          result.newFacts,
+          result.sessionSummary,
+          { updateSessionId: activeAutoSessionIdRef.current }
+        );
+        latestMemoryRef.current = merged.next;
+        setMemory(merged.next);
         setMemoryClearedAt(null);
-        if (resolvedSessionId) {
-          activeAutoSessionIdRef.current = resolvedSessionId;
-          setPersistedActiveSessionId(resolvedSessionId);
+        if (merged.sessionId) {
+          activeAutoSessionIdRef.current = merged.sessionId;
+          setPersistedActiveSessionId(merged.sessionId);
         }
       }
       if (tailMsgId) {
@@ -576,6 +597,7 @@ export default function App() {
         activeSessionId: activeAutoSessionIdRef.current,
       });
       if (localCompiled.compiledCount > 0) {
+        latestMemoryRef.current = localCompiled.memory;
         setMemory(localCompiled.memory);
         setMemoryClearedAt(null);
         if (localCompiled.activeSessionId) {
@@ -1059,7 +1081,10 @@ export default function App() {
   }, [clearError, syncElectronClickThrough]);
 
   const hasTopBarItems =
-    isWatchingScreen || settings.webSearchEnabled || Boolean(errorMessage);
+    isWatchingScreen ||
+    settings.webSearchEnabled ||
+    settings.proactiveModeEnabled ||
+    Boolean(errorMessage);
 
   // Clean "top-bar" systematically when errorMessage becomes null (even when unmounted mid-hover)
   useEffect(() => {
@@ -1133,7 +1158,9 @@ export default function App() {
           onMouseEnter={hasTopBarItems ? onTopBarEnter : undefined}
           onMouseLeave={hasTopBarItems ? onTopBarLeave : undefined}
           className={`flex flex-wrap items-center justify-center gap-2 ${
-            isWatchingScreen || settings.webSearchEnabled
+            isWatchingScreen ||
+            settings.webSearchEnabled ||
+            settings.proactiveModeEnabled
               ? "pointer-events-auto"
               : "pointer-events-none"
           }`}
@@ -1167,6 +1194,29 @@ export default function App() {
                 }}
                 title={copy.webSearchOnTitle}
                 aria-label={copy.webSearchOnTitle}
+                className="ml-0.5 rounded-lg border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                {copy.stop}
+              </button>
+            </div>
+          )}
+
+          {settings.proactiveModeEnabled && (
+            <div className="app-no-drag flex items-center gap-2 rounded-xl border border-[#E2B887]/35 bg-zinc-950/88 px-2.5 py-1.5 text-xs text-zinc-200 shadow-lg backdrop-blur-md">
+              <Zap className="h-3.5 w-3.5 text-[#E2B887]" aria-hidden="true" />
+              <span className="whitespace-nowrap font-medium tracking-wide text-zinc-200">
+                {copy.proactiveBadge}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setSettings((prev) => ({
+                    ...prev,
+                    proactiveModeEnabled: false,
+                  }))
+                }
+                title={copy.proactiveOnTitle}
+                aria-label={copy.proactiveOnTitle}
                 className="ml-0.5 rounded-lg border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
               >
                 {copy.stop}
@@ -1258,6 +1308,7 @@ export default function App() {
           isMicMuted={isMicMuted}
           isWatchingScreen={isWatchingScreen}
           webSearchEnabled={settings.webSearchEnabled}
+          proactiveModeEnabled={settings.proactiveModeEnabled}
           showSubtitles={settings.display.showSubtitles}
           textInputOpen={textInputOpen}
           onToggleTextInput={() => setTextInputOpen((v) => !v)}
@@ -1272,6 +1323,12 @@ export default function App() {
               webSearchEnabled: !prev.webSearchEnabled,
             }));
           }}
+          onToggleProactiveMode={() =>
+            setSettings((prev) => ({
+              ...prev,
+              proactiveModeEnabled: !prev.proactiveModeEnabled,
+            }))
+          }
           onToggleSubtitles={() =>
             setSettings((prev) => ({
               ...prev,
