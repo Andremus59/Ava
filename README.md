@@ -9,6 +9,7 @@
 #### 1. Conversation vocale et textuelle en temps réel
 - **Mode vocal interactif (« Parler ») :** discussion vocale bidirectionnelle à faible latence propulsée par Gemini Live, avec gestion du micro (couper/réactiver) et possibilité d'interrompre l'avatar pendant qu'il parle.
 - **Mode texte hybride :** saisie de messages écrits (même pendant un appel vocal) avec lecture vocale neurale activable ou mode texte silencieux.
+- **Mode proactif autonome avec bouton dédié, badge de statut et option synchronisée dans les réglages.
 - **Bilingue Français / Anglais & 8 voix neurales :** bascule rapide `FR / EN` depuis la barre de contrôle et choix parmi 8 voix (4 françaises : *Camille, Léa, Élodie, Chloé* ; 4 anglaises : *Charlotte UK, Sienna AU, Cleo US, Hannah CA*) avec bouton d'écoute/aperçu.
 
 #### 2. Avatar 3D expressif et personnalisable
