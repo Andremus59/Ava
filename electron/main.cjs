@@ -1,6 +1,7 @@
 const { app, BrowserWindow, desktopCapturer, ipcMain, screen, session } = require("electron");
 const fs = require("fs");
 const path = require("path");
+const iconPath = path.join(__dirname, "..", "src", "assets", "images", "icon.ico");
 
 const {
   safeReadJsonWithBackup,
@@ -190,6 +191,7 @@ function createWindow() {
       nodeIntegration: false,
       backgroundThrottling: false,
     },
+   icon: iconPath,
   });
 
   // Autorise le microphone et le partage d'écran
