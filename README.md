@@ -19,4 +19,5 @@ Les bibliothèques tierces, modèles 3D et API utilisés restent la propriété 
 
 © 2026 — Code published for demonstration and educational purposes only. All rights reserved.  
 Third-party libraries, 3D models, and APIs remain the property of their respective owners and are governed by their own licenses.
+
 ---
