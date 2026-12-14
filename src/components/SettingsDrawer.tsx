@@ -9,6 +9,7 @@ import {
   Languages,
   Link2,
   Loader2,
+  Play,
   Plus,
   RotateCcw,
   Search,
@@ -22,8 +23,11 @@ import {
   Zap,
 } from "lucide-react";
 import type {
+  ActivityReactionMode,
+  ActivityTriggerRule,
   AvatarFraming,
   AvatarModelConfig,
+  AvatarReactionGesture,
   AvatarSize,
   BackdropMode,
   CompanionLanguage,
@@ -33,6 +37,7 @@ import type {
   TranscriptEntry,
   VoiceName,
 } from "../types/companion";
+import { getDefaultActivityTriggers } from "../utils/activityTriggers";
 import { MOOD_LABELS } from "../utils/i18n";
 import type {
   ShapeKeyCategory,
@@ -82,6 +87,10 @@ interface SettingsDrawerProps {
   isLiveConnected: boolean;
   onPreviewVoice: (voice: VoiceName) => void;
   previewingVoice: VoiceName | null;
+  onTestActivityReaction?: (
+    mood: CompanionMood,
+    gesture: AvatarReactionGesture
+  ) => void;
   onHoverEnter?: () => void;
   onHoverLeave?: () => void;
 }
@@ -165,8 +174,27 @@ const MOOD_IDS: CompanionMood[] = [
   "listening",
   "thinking",
   "smile",
+  "joyful",
+  "curious",
+  "relaxed",
+  "enthusiastic",
   "surprised",
   "teasing",
+];
+
+const REACTION_GESTURE_OPTIONS: Array<{
+  id: AvatarReactionGesture;
+  fr: string;
+  en: string;
+}> = [
+  { id: "none", fr: "Aucun geste", en: "No gesture" },
+  { id: "music_groove", fr: "Balancement joyeux", en: "Happy groove" },
+  { id: "curious_tilt", fr: "Tête penchée curieuse", en: "Curious tilt" },
+  { id: "relax_ease", fr: "Respiration apaisée", en: "Calm ease" },
+  { id: "enthusiastic_cheer", fr: "Hochement + pouce levé", en: "Cheer + thumbs up" },
+  { id: "nod", fr: "Hochement de tête", en: "Gentle nod" },
+  { id: "thumbup", fr: "Pouce levé", en: "Thumbs up" },
+  { id: "handup", fr: "Signe de la main", en: "Hand wave" },
 ];
 
 export function SettingsDrawer({
@@ -197,6 +225,7 @@ export function SettingsDrawer({
   isLiveConnected,
   onPreviewVoice,
   previewingVoice,
+  onTestActivityReaction,
   onHoverEnter,
   onHoverLeave,
 }: SettingsDrawerProps) {
@@ -216,6 +245,8 @@ export function SettingsDrawer({
   const [shapeKeyCategory, setShapeKeyCategory] = useState<
     ShapeKeyCategory | "all"
   >("all");
+  const [showActivityTriggers, setShowActivityTriggers] = useState(false);
+  const [expandedTriggerId, setExpandedTriggerId] = useState<string | null>(null);
 
   // Memory editing & extraction states
   const [newFactText, setNewFactText] = useState("");
@@ -1660,6 +1691,356 @@ export function SettingsDrawer({
                       }`}
                     />
                   </button>
+                </div>
+
+                {/* Collapsible Scripted Software Triggers Editor */}
+                <div className="rounded-xl border border-white/10 bg-black/25">
+                  <button
+                    type="button"
+                    onClick={() => setShowActivityTriggers((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-medium text-zinc-200 hover:text-white"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Sparkles
+                        className="h-3.5 w-3.5 text-[#E2B887]"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {isEn
+                          ? "Scripted software reactions"
+                          : "Déclencheurs logiciels scriptés"}
+                      </span>
+                      <span className="text-[11px] text-zinc-500">
+                        ({settings.activityTriggers.filter((t) => t.enabled).length}/
+                        {settings.activityTriggers.length})
+                      </span>
+                    </span>
+                    {showActivityTriggers ? (
+                      <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+                    )}
+                  </button>
+
+                  {showActivityTriggers && (
+                    <div className="space-y-2.5 border-t border-white/8 px-3 py-3">
+                      <p className="text-[11px] leading-snug text-zinc-400">
+                        {isEn
+                          ? "Define automatic expressions and gestures triggered by apps, media players, messaging, video, or social posts (active when Autonomous mode is enabled)."
+                          : "Définis les expressions et réactions automatiques selon les logiciels ou activités détectés (actifs quand le mode autonome est activé)."}
+                      </p>
+
+                      <div className="space-y-2">
+                        {settings.activityTriggers.map((rule) => {
+                          const isExpanded = expandedTriggerId === rule.id;
+                          const updateRule = (
+                            patch: Partial<ActivityTriggerRule>
+                          ) => {
+                            onUpdateSettings((prev) => ({
+                              ...prev,
+                              activityTriggers: prev.activityTriggers.map((r) =>
+                                r.id === rule.id ? { ...r, ...patch } : r
+                              ),
+                            }));
+                          };
+
+                          return (
+                            <div
+                              key={rule.id}
+                              className="rounded-lg border border-white/10 bg-black/35 p-2.5 space-y-2"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedTriggerId(
+                                      isExpanded ? null : rule.id
+                                    )
+                                  }
+                                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                                >
+                                  {isExpanded ? (
+                                    <ChevronDown className="h-3 w-3 shrink-0 text-zinc-400" />
+                                  ) : (
+                                    <ChevronRight className="h-3 w-3 shrink-0 text-zinc-400" />
+                                  )}
+                                  <span className="truncate text-xs font-medium text-zinc-100">
+                                    {rule.label}
+                                  </span>
+                                  <span className="shrink-0 text-[10px] text-[#E2B887]">
+                                    {moodDict[rule.mood]?.label ?? rule.mood}
+                                  </span>
+                                </button>
+
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  {onTestActivityReaction && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onTestActivityReaction(
+                                          rule.mood,
+                                          rule.gesture
+                                        )
+                                      }
+                                      title={
+                                        isEn
+                                          ? "Preview 3D reaction"
+                                          : "Tester la réaction 3D"
+                                      }
+                                      className="inline-flex items-center gap-1 rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 hover:border-[#E2B887]/50 hover:text-[#E2B887]"
+                                    >
+                                      <Play className="h-2.5 w-2.5" />
+                                      <span>{isEn ? "Test" : "Test"}</span>
+                                    </button>
+                                  )}
+                                  <input
+                                    type="checkbox"
+                                    checked={rule.enabled}
+                                    onChange={(e) =>
+                                      updateRule({ enabled: e.target.checked })
+                                    }
+                                    aria-label={rule.label}
+                                    className="h-3.5 w-3.5 accent-[#E2B887]"
+                                  />
+                                </div>
+                              </div>
+
+                              {isExpanded && (
+                                <div className="space-y-2 border-t border-white/8 pt-2 text-[11px]">
+                                  <div>
+                                    <label className="block text-[10px] text-zinc-400">
+                                      {isEn ? "Trigger name" : "Nom du déclencheur"}
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={rule.label}
+                                      maxLength={60}
+                                      onChange={(e) =>
+                                        updateRule({ label: e.target.value })
+                                      }
+                                      className="mt-1 w-full rounded-md border border-white/10 bg-black/50 px-2 py-1 text-xs text-zinc-100 focus:border-[#E2B887]/60 focus:outline-none"
+                                    />
+                                  </div>
+
+                                  <div>
+                                    <label className="block text-[10px] text-zinc-400">
+                                      {isEn
+                                        ? "App / window keywords (comma-separated)"
+                                        : "Mots-clés logiciels / fenêtres (séparés par virgule)"}
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={rule.keywords.join(", ")}
+                                      onChange={(e) =>
+                                        updateRule({
+                                          keywords: e.target.value
+                                            .split(",")
+                                            .map((s) => s.trim())
+                                            .filter(Boolean),
+                                        })
+                                      }
+                                      className="mt-1 w-full rounded-md border border-white/10 bg-black/50 px-2 py-1 font-[var(--font-mono)] text-[11px] text-zinc-200 focus:border-[#E2B887]/60 focus:outline-none"
+                                    />
+                                  </div>
+
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <div>
+                                      <label className="block text-[10px] text-zinc-400">
+                                        {isEn ? "Expression" : "Expression"}
+                                      </label>
+                                      <select
+                                        value={rule.mood}
+                                        onChange={(e) =>
+                                          updateRule({
+                                            mood: e.target.value as CompanionMood,
+                                          })
+                                        }
+                                        className="mt-1 w-full rounded-md border border-white/10 bg-[#0d0f14] px-2 py-1 text-xs text-zinc-100 focus:border-[#E2B887]/60 focus:outline-none"
+                                      >
+                                        {MOOD_IDS.map((m) => (
+                                          <option key={m} value={m}>
+                                            {moodDict[m].label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </div>
+
+                                    <div>
+                                      <label className="block text-[10px] text-zinc-400">
+                                        {isEn ? "3D Gesture" : "Geste 3D"}
+                                      </label>
+                                      <select
+                                        value={rule.gesture}
+                                        onChange={(e) =>
+                                          updateRule({
+                                            gesture: e.target
+                                              .value as AvatarReactionGesture,
+                                          })
+                                        }
+                                        className="mt-1 w-full rounded-md border border-white/10 bg-[#0d0f14] px-2 py-1 text-xs text-zinc-100 focus:border-[#E2B887]/60 focus:outline-none"
+                                      >
+                                        {REACTION_GESTURE_OPTIONS.map((g) => (
+                                          <option key={g.id} value={g.id}>
+                                            {isEn ? g.en : g.fr}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                  </div>
+
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <div>
+                                      <label className="block text-[10px] text-zinc-400">
+                                        {isEn ? "Reaction mode" : "Type de réaction"}
+                                      </label>
+                                      <select
+                                        value={rule.reactionMode}
+                                        onChange={(e) =>
+                                          updateRule({
+                                            reactionMode: e.target
+                                              .value as ActivityReactionMode,
+                                          })
+                                        }
+                                        className="mt-1 w-full rounded-md border border-white/10 bg-[#0d0f14] px-2 py-1 text-xs text-zinc-100 focus:border-[#E2B887]/60 focus:outline-none"
+                                      >
+                                        <option value="visual">
+                                          {isEn
+                                            ? "Visual only (silent)"
+                                            : "Visuelle (silencieuse)"}
+                                        </option>
+                                        <option value="speak">
+                                          {isEn
+                                            ? "Visual + Speak"
+                                            : "Visuelle + Parole"}
+                                        </option>
+                                      </select>
+                                    </div>
+
+                                    <div>
+                                      <label className="block text-[10px] text-zinc-400">
+                                        {isEn ? "Cooldown (sec)" : "Délai min (sec)"}
+                                      </label>
+                                      <input
+                                        type="number"
+                                        min={10}
+                                        max={3600}
+                                        value={rule.cooldownSec}
+                                        onChange={(e) =>
+                                          updateRule({
+                                            cooldownSec: Math.max(
+                                              10,
+                                              Number(e.target.value) || 60
+                                            ),
+                                          })
+                                        }
+                                        className="mt-1 w-full rounded-md border border-white/10 bg-black/50 px-2 py-1 text-xs text-zinc-100 focus:border-[#E2B887]/60 focus:outline-none"
+                                      />
+                                    </div>
+                                  </div>
+
+                                  {rule.reactionMode === "speak" && (
+                                    <div>
+                                      <label className="block text-[10px] text-zinc-400">
+                                        {isEn
+                                          ? "Spoken cue / instruction"
+                                          : "Consigne de réaction orale"}
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={rule.spokenPrompt || ""}
+                                        onChange={(e) =>
+                                          updateRule({
+                                            spokenPrompt: e.target.value,
+                                          })
+                                        }
+                                        placeholder={
+                                          isEn
+                                            ? "React briefly with enthusiasm..."
+                                            : "Réagis brièvement avec chaleur..."
+                                        }
+                                        className="mt-1 w-full rounded-md border border-white/10 bg-black/50 px-2 py-1 text-xs text-zinc-100 focus:border-[#E2B887]/60 focus:outline-none"
+                                      />
+                                    </div>
+                                  )}
+
+                                  <div className="flex justify-end">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateSettings((prev) => ({
+                                          ...prev,
+                                          activityTriggers:
+                                            prev.activityTriggers.filter(
+                                              (r) => r.id !== rule.id
+                                            ),
+                                        }))
+                                      }
+                                      className="inline-flex items-center gap-1 text-[10px] text-red-400 hover:text-red-300"
+                                    >
+                                      <Trash2 className="h-3 w-3" />
+                                      <span>
+                                        {isEn ? "Remove trigger" : "Supprimer"}
+                                      </span>
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const newId = `trigger-custom-${Date.now()}`;
+                            const newRule: ActivityTriggerRule = {
+                              id: newId,
+                              label: isEn
+                                ? "New software trigger"
+                                : "Nouveau déclencheur",
+                              enabled: true,
+                              keywords: ["app"],
+                              mood: "curious",
+                              gesture: "nod",
+                              reactionMode: "visual",
+                              cooldownSec: 60,
+                            };
+                            onUpdateSettings((prev) => ({
+                              ...prev,
+                              activityTriggers: [
+                                ...prev.activityTriggers,
+                                newRule,
+                              ],
+                            }));
+                            setExpandedTriggerId(newId);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-white/10"
+                        >
+                          <Plus className="h-3 w-3 text-[#E2B887]" />
+                          <span>
+                            {isEn ? "Add trigger" : "Ajouter un déclencheur"}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onUpdateSettings((prev) => ({
+                              ...prev,
+                              activityTriggers: getDefaultActivityTriggers(lang),
+                            }));
+                            setExpandedTriggerId(null);
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>{isEn ? "Defaults" : "Par défaut"}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 

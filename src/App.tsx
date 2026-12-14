@@ -233,6 +233,7 @@ export default function App() {
     toggleSpeakTextReplies,
     handleHeadSpeechStateChange,
     handleHeadAudioLevelChange,
+    triggerActivityReactionPreview,
   } = useCompanionLive({
     systemInstruction,
     voice: settings.voice,
@@ -240,6 +241,7 @@ export default function App() {
     companionName: settings.name,
     webSearchEnabled: settings.webSearchEnabled,
     proactiveModeEnabled: settings.proactiveModeEnabled,
+    activityTriggers: settings.activityTriggers,
     talkingHeadRef,
     onInitialMemoryLoaded: handleInitialMemoryLoaded,
   });
@@ -1460,6 +1462,10 @@ export default function App() {
         isLiveConnected={isLiveConnected}
         onPreviewVoice={(v) => void previewVoice(v)}
         previewingVoice={previewingVoice}
+        onTestActivityReaction={(mood, gesture) => {
+          setManualMood(null);
+          triggerActivityReactionPreview(mood, gesture);
+        }}
         onHoverEnter={onSettingsEnter}
         onHoverLeave={onSettingsLeave}
       />

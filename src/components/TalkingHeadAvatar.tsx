@@ -19,6 +19,7 @@ import playbackWorkletUrl from "@met4citizen/talkinghead/modules/playback-workle
 import { AlertTriangle, Loader2, RotateCcw } from "lucide-react";
 import type {
   AvatarFraming,
+  AvatarReactionGesture,
   AvatarSize,
   CompanionLanguage,
   CompanionMood,
@@ -39,6 +40,7 @@ export interface TalkingHeadHandle {
   speakWavBase64: (wavBase64: string) => Promise<void>;
   stopSpeaking: () => void;
   setMood: (mood: CompanionMood) => void;
+  playReactionGesture: (gesture: AvatarReactionGesture) => void;
   setView: (framing: AvatarFraming) => void;
   setShapeKeyOverride: (key: string, value: number | null) => void;
   clearShapeKeyOverrides: () => void;
@@ -304,6 +306,129 @@ function registerCompanionMoods(head: TalkingHead): void {
     anims: cloneAnims(),
   };
 
+  const joyfulAnims = cloneAnims();
+  const joyfulHead = joyfulAnims.find((a) => a.name === "head");
+  if (joyfulHead) {
+    joyfulHead.idle = {
+      dt: [[480, 1250]],
+      vs: {
+        bodyRotateX: [[-0.06, 0.08]],
+        bodyRotateY: [[-0.18, 0.18]],
+        bodyRotateZ: [[-0.11, 0.11]],
+      },
+    };
+  }
+  const joyfulMood: TalkingHeadMoodConfig = {
+    baseline: {
+      eyesLookDown: 0.03,
+      mouthSmile: 0.72,
+      cheekSquintLeft: 0.48,
+      cheekSquintRight: 0.48,
+      eyeSquintLeft: 0.34,
+      eyeSquintRight: 0.34,
+      browOuterUpLeft: 0.22,
+      browOuterUpRight: 0.22,
+      headRotateZ: 0.035,
+    },
+    speech: { deltaRate: 0.04, deltaPitch: 0.12, deltaVolume: 0 },
+    anims: joyfulAnims,
+  };
+
+  const curiousAnims = cloneAnims();
+  const curiousHead = curiousAnims.find((a) => a.name === "head");
+  if (curiousHead) {
+    curiousHead.idle = {
+      delay: [200, 1000],
+      dt: [[900, 2600]],
+      vs: {
+        bodyRotateX: [[-0.05, 0.05]],
+        bodyRotateY: [[-0.16, 0.12]],
+        bodyRotateZ: [[0.02, 0.14]],
+      },
+    };
+  }
+  const curiousMood: TalkingHeadMoodConfig = {
+    baseline: {
+      eyesLookDown: 0.01,
+      browInnerUp: 0.34,
+      browOuterUpRight: 0.42,
+      browOuterUpLeft: 0.16,
+      eyeWideLeft: 0.26,
+      eyeWideRight: 0.26,
+      mouthSmile: 0.14,
+      mouthPucker: 0.06,
+      headRotateZ: 0.105,
+      headRotateY: -0.07,
+      headRotateX: -0.035,
+    },
+    speech: { deltaRate: 0.02, deltaPitch: 0.07, deltaVolume: 0 },
+    anims: curiousAnims,
+  };
+
+  const relaxedAnims = cloneAnims();
+  const relaxedBreath = relaxedAnims.find((a) => a.name === "breathing");
+  if (relaxedBreath) {
+    relaxedBreath.delay = 2000;
+    relaxedBreath.dt = [1900, 700, 1800];
+    relaxedBreath.vs = { chestInhale: [0.42, 0.42, 0] };
+  }
+  const relaxedHead = relaxedAnims.find((a) => a.name === "head");
+  if (relaxedHead) {
+    relaxedHead.idle = {
+      delay: [600, 1800],
+      dt: [[2200, 5600]],
+      vs: {
+        bodyRotateX: [[-0.02, 0.06]],
+        bodyRotateY: [[-0.12, 0.12]],
+        bodyRotateZ: [[-0.04, 0.04]],
+      },
+    };
+  }
+  const relaxedMood: TalkingHeadMoodConfig = {
+    baseline: {
+      eyesLookDown: 0.08,
+      mouthSmile: 0.24,
+      eyeSquintLeft: 0.24,
+      eyeSquintRight: 0.24,
+      cheekSquintLeft: 0.14,
+      cheekSquintRight: 0.14,
+      browInnerUp: 0.04,
+      headRotateX: 0.02,
+    },
+    speech: { deltaRate: -0.06, deltaPitch: -0.04, deltaVolume: 0 },
+    anims: relaxedAnims,
+  };
+
+  const enthusiasticAnims = cloneAnims();
+  const enthusiasticHead = enthusiasticAnims.find((a) => a.name === "head");
+  if (enthusiasticHead) {
+    enthusiasticHead.idle = {
+      dt: [[360, 920]],
+      vs: {
+        bodyRotateX: [[-0.08, 0.08]],
+        bodyRotateY: [[-0.22, 0.22]],
+        bodyRotateZ: [[-0.1, 0.1]],
+      },
+    };
+  }
+  const enthusiasticMood: TalkingHeadMoodConfig = {
+    baseline: {
+      eyesLookDown: 0.0,
+      mouthSmile: 0.84,
+      mouthOpen: 0.1,
+      cheekSquintLeft: 0.56,
+      cheekSquintRight: 0.56,
+      eyeWideLeft: 0.34,
+      eyeWideRight: 0.34,
+      browInnerUp: 0.4,
+      browOuterUpLeft: 0.48,
+      browOuterUpRight: 0.48,
+      headRotateX: -0.03,
+    },
+    speech: { deltaRate: 0.07, deltaPitch: 0.15, deltaVolume: 0 },
+    anims: enthusiasticAnims,
+  };
+
   head.animMoods["neutral"] = {
     ...neutralBase,
     baseline: { eyesLookDown: 0.06, mouthSmile: 0.06 },
@@ -313,6 +438,70 @@ function registerCompanionMoods(head: TalkingHead): void {
   head.animMoods["smile"] = smileMood;
   head.animMoods["surprised"] = surprisedMood;
   head.animMoods["teasing"] = teasingMood;
+  head.animMoods["joyful"] = joyfulMood;
+  head.animMoods["curious"] = curiousMood;
+  head.animMoods["relaxed"] = relaxedMood;
+  head.animMoods["enthusiastic"] = enthusiasticMood;
+
+  head.animEmojis["reaction_music_groove"] = {
+    dt: [360, 420, 420, 420, 420, 400],
+    rescale: [0, 0, 0, 0, 0, 1],
+    vs: {
+      mouthSmile: [0.68, 0.78, 0.78, 0.78, 0.72, 0.6],
+      cheekSquintLeft: [0.46],
+      cheekSquintRight: [0.46],
+      bodyRotateZ: [0, 0.09, -0.09, 0.08, -0.06, 0],
+      bodyRotateX: [0, -0.04, 0.03, -0.04, 0.02, 0],
+    },
+  };
+  head.animEmojis["reaction_curious_tilt"] = {
+    dt: [420, 1800, 520],
+    rescale: [0, 1, 0],
+    vs: {
+      browInnerUp: [0.38],
+      browOuterUpRight: [0.48],
+      eyeWideLeft: [0.32],
+      eyeWideRight: [0.32],
+      mouthSmile: [0.16],
+      bodyRotateZ: [0, 0.13, 0.04],
+      bodyRotateY: [0, -0.08, 0],
+      bodyRotateX: [0, -0.04, 0],
+    },
+  };
+  head.animEmojis["reaction_relax_ease"] = {
+    dt: [850, 1400, 850],
+    rescale: [0, 1, 0],
+    vs: {
+      chestInhale: [0, 0.65, 0],
+      eyeSquintLeft: [0.28],
+      eyeSquintRight: [0.28],
+      mouthSmile: [0.3],
+      bodyRotateX: [0, 0.04, 0],
+      bodyRotateZ: [0, -0.03, 0],
+    },
+  };
+  head.animEmojis["reaction_enthusiastic_cheer"] = {
+    dt: [300, 320, 320, 1200, 450],
+    rescale: [0, 0, 0, 1, 0],
+    vs: {
+      mouthSmile: [0.85],
+      browInnerUp: [0.45],
+      browOuterUpLeft: [0.5],
+      browOuterUpRight: [0.5],
+      eyeWideLeft: [0.35],
+      eyeWideRight: [0.35],
+      bodyRotateX: [0, -0.08, 0.04, -0.06, 0],
+      gesture: [["thumbup", 2.2], null],
+    },
+  };
+  head.animEmojis["reaction_nod"] = {
+    dt: [260, 320, 320],
+    rescale: [0, 1, 0],
+    vs: {
+      mouthSmile: [0.45],
+      bodyRotateX: [0, 0.08, 0],
+    },
+  };
 }
 
 export const TalkingHeadAvatar = forwardRef<
@@ -618,6 +807,40 @@ export const TalkingHeadAvatar = forwardRef<
           } catch {
             // Ignore unknown mood before full mount
           }
+        }
+      },
+
+      playReactionGesture: (gesture: AvatarReactionGesture) => {
+        const head = headRef.current;
+        if (!head || !isAvatarReadyRef.current || gesture === "none") return;
+        try {
+          switch (gesture) {
+            case "music_groove":
+              head.playGesture("reaction_music_groove", 2.8, false, 450);
+              break;
+            case "curious_tilt":
+              head.playGesture("reaction_curious_tilt", 2.8, false, 500);
+              break;
+            case "relax_ease":
+              head.playGesture("reaction_relax_ease", 3.2, false, 650);
+              break;
+            case "enthusiastic_cheer":
+              head.playGesture("reaction_enthusiastic_cheer", 2.8, false, 450);
+              break;
+            case "nod":
+              head.playGesture("reaction_nod", 1.2, false, 300);
+              break;
+            case "thumbup":
+              head.playGesture("thumbup", 2.4, false, 500);
+              break;
+            case "handup":
+              head.playGesture("handup", 2.4, false, 500);
+              break;
+            default:
+              break;
+          }
+        } catch {
+          // Ignore if gesture isn't supported by active .glb skeleton
         }
       },
 

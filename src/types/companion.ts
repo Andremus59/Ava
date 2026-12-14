@@ -8,7 +8,36 @@ export type CompanionMood =
   | "thinking"
   | "smile"
   | "surprised"
-  | "teasing";
+  | "teasing"
+  | "joyful"
+  | "curious"
+  | "relaxed"
+  | "enthusiastic";
+
+export type AvatarReactionGesture =
+  | "none"
+  | "music_groove"
+  | "curious_tilt"
+  | "relax_ease"
+  | "enthusiastic_cheer"
+  | "nod"
+  | "thumbup"
+  | "handup";
+
+export type ActivityReactionMode = "visual" | "speak";
+
+export interface ActivityTriggerRule {
+  id: string;
+  label: string;
+  enabled: boolean;
+  keywords: string[];
+  excludeKeywords?: string[];
+  mood: CompanionMood;
+  gesture: AvatarReactionGesture;
+  reactionMode: ActivityReactionMode;
+  spokenPrompt?: string;
+  cooldownSec: number;
+}
 
 export type AvatarFraming = "head" | "upper";
 
@@ -65,6 +94,7 @@ export interface CompanionSettings {
   display: DisplaySpec;
   activeModelId: string;
   customModelUrl: string;
+  activityTriggers: ActivityTriggerRule[];
 }
 
 export type ProactiveCategory =
@@ -72,6 +102,10 @@ export type ProactiveCategory =
   | "web_published"
   | "break_reminder"
   | "milestone"
+  | "music_listening"
+  | "messaging_opened"
+  | "video_watching"
+  | "social_post"
   | "none";
 
 export interface ProactiveEvaluationResult {

@@ -151,6 +151,7 @@ declare module "@met4citizen/talkinghead" {
       update: () => void;
     };
     animMoods: Record<string, TalkingHeadMoodConfig>;
+    animEmojis: Record<string, Record<string, unknown>>;
     mtAvatar: Record<string, TalkingHeadMorphTarget>;
     lipsync: Record<
       string,

@@ -11,6 +11,10 @@ export const MOOD_LABELS: Record<
     smile: { label: "Sourire", description: "Chaleureuse" },
     surprised: { label: "Surpris", description: "Étonnement vif" },
     teasing: { label: "Taquin", description: "Sourire complice" },
+    joyful: { label: "Joie", description: "Radieuse et entraînante" },
+    curious: { label: "Curieux", description: "Intéressée et attentive" },
+    relaxed: { label: "Détendu", description: "Posée et apaisée" },
+    enthusiastic: { label: "Enthousiaste", description: "Vive et rayonnante" },
   },
   en: {
     neutral: { label: "Neutral", description: "Calm and natural" },
@@ -19,6 +23,10 @@ export const MOOD_LABELS: Record<
     smile: { label: "Smile", description: "Warm expression" },
     surprised: { label: "Surprised", description: "Wide-eyed surprise" },
     teasing: { label: "Teasing", description: "Playful smirk" },
+    joyful: { label: "Joyful", description: "Bright and upbeat" },
+    curious: { label: "Curious", description: "Inquisitive tilt" },
+    relaxed: { label: "Relaxed", description: "Calm and at ease" },
+    enthusiastic: { label: "Enthusiastic", description: "Radiant excitement" },
   },
 };
 

@@ -11,6 +11,10 @@ export const MOOD_OPTIONS: Array<{
   { id: "smile", label: "Sourire", description: "Chaleureuse" },
   { id: "surprised", label: "Surpris", description: "Étonnement vif" },
   { id: "teasing", label: "Taquin", description: "Sourire complice" },
+  { id: "joyful", label: "Joie", description: "Radieuse et entraînante" },
+  { id: "curious", label: "Curieux", description: "Intéressée et attentive" },
+  { id: "relaxed", label: "Détendu", description: "Posée et apaisée" },
+  { id: "enthusiastic", label: "Enthousiaste", description: "Vive et rayonnante" },
 ];
 
 const TAG_REGEX = /\[(?:humeur|mood|emotion|émotion)\s*:\s*([^\]]+)\]/gi;
@@ -28,13 +32,25 @@ function normalizeToken(raw: string): string {
 export function mapTagToMood(rawValue: string): CompanionMood | null {
   const token = normalizeToken(rawValue);
   if (!token) return null;
-  if (token.includes("souri") || token === "happy" || token === "joy" || token === "warm" || token === "smile") {
+  if (token.includes("enthousias") || token === "enthusiastic" || token.includes("excit") || token === "thrilled") {
+    return "enthusiastic";
+  }
+  if (token === "joie" || token.includes("joye") || token === "joy" || token === "joyful" || token === "happy") {
+    return "joyful";
+  }
+  if (token.includes("curie") || token === "curious" || token === "intrigued") {
+    return "curious";
+  }
+  if (token.includes("detend") || token.includes("relax") || token.includes("apais") || token === "chill") {
+    return "relaxed";
+  }
+  if (token.includes("souri") || token === "warm" || token === "smile") {
     return "smile";
   }
   if (token.includes("ecout") || token === "listening" || token === "attentive") {
     return "listening";
   }
-  if (token.includes("reflex") || token.includes("pens") || token === "thinking" || token === "curious") {
+  if (token.includes("reflex") || token.includes("pens") || token === "thinking") {
     return "thinking";
   }
   if (token.includes("surpr") || token === "amazed" || token === "shocked") {

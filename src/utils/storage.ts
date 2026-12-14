@@ -6,6 +6,10 @@ import type {
   ElectronPersistentStore,
   TranscriptEntry,
 } from "../types/companion";
+import {
+  DEFAULT_ACTIVITY_TRIGGERS_FR,
+  normalizeActivityTriggers,
+} from "./activityTriggers";
 
 // Fallback 2D studio portrait in case WebGL or 3D GLB loading fails
 export const FALLBACK_PORTRAIT_URL =
@@ -148,6 +152,11 @@ export const DEFAULT_SETTINGS: CompanionSettings = {
   },
   activeModelId: DEFAULT_MODEL_CONFIG.id,
   customModelUrl: "",
+  activityTriggers: DEFAULT_ACTIVITY_TRIGGERS_FR.map((rule) => ({
+    ...rule,
+    keywords: [...rule.keywords],
+    excludeKeywords: rule.excludeKeywords ? [...rule.excludeKeywords] : undefined,
+  })),
 };
 
 export const DEFAULT_MEMORY: CompanionMemoryData = {
@@ -232,7 +241,7 @@ Personality:
 ${customNotes ? `- Additional notes: ${customNotes}` : ""}
 
 3D Facial Expressions:
-- In text replies (or when shifting tone), you may start your reply with a subtle mood tag from: [mood:neutral], [mood:smile], [mood:thinking], [mood:surprised], [mood:teasing], [mood:listening]. Never speak or explain this tag.
+- In text replies (or when shifting tone), you may start your reply with a subtle mood tag from: [mood:neutral], [mood:smile], [mood:joyful], [mood:curious], [mood:relaxed], [mood:enthusiastic], [mood:thinking], [mood:surprised], [mood:teasing], [mood:listening]. Never speak or explain this tag.
 
 Lexical Range & Anti-Repetition:
 - Actively vary your vocabulary, idioms, verbs, and sentence openings on every turn.
@@ -318,7 +327,7 @@ Personnalité :
 ${customNotes ? `- Instructions complémentaires : ${customNotes}` : ""}
 
 Expressions faciales 3D :
-- En mode texte (et lorsque tu veux nuancer ton attitude), tu peux commencer ta réponse par une balise courte parmi : [humeur:neutre], [humeur:sourire], [humeur:réflexion], [humeur:surpris], [humeur:taquin], [humeur:écoute]. N'en parle jamais à voix haute et n'explique jamais cette balise.
+- En mode texte (et lorsque tu veux nuancer ton attitude), tu peux commencer ta réponse par une balise courte parmi : [humeur:neutre], [humeur:sourire], [humeur:joie], [humeur:curieux], [humeur:detendu], [humeur:enthousiaste], [humeur:réflexion], [humeur:surpris], [humeur:taquin], [humeur:écoute]. N'en parle jamais à voix haute et n'explique jamais cette balise.
 
 Richesse lexicale et anti-répétition :
 - Renouvelle activement ton vocabulaire, tes verbes, tes images et tes débuts de phrase à chaque intervention.
@@ -422,6 +431,10 @@ export function loadSettings(): CompanionSettings {
         ...DEFAULT_SETTINGS.display,
         ...(parsed.display ?? {}),
       },
+      activityTriggers: normalizeActivityTriggers(
+        parsed.activityTriggers,
+        resolvedLang
+      ),
     };
 
     // Migrate pre-existing localStorage settings to Electron disk file if disk lacked them

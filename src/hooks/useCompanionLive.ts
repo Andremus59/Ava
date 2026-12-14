@@ -8,6 +8,8 @@ import {
 } from "@google/genai";
 import type { TalkingHeadHandle } from "../components/TalkingHeadAvatar";
 import type {
+  ActivityTriggerRule,
+  AvatarReactionGesture,
   CompanionLanguage,
   CompanionMemoryData,
   CompanionMood,
@@ -41,6 +43,11 @@ import {
 import { shouldTriggerWebSearch } from "../utils/clientWebSearch";
 import { buildLexicalVarietyInstruction } from "../utils/lexicalVariety";
 import {
+  getHoldDurationMsForMood,
+  getReactionForProactiveCategory,
+  matchActivityTriggerRule,
+} from "../utils/activityTriggers";
+import {
   loadTranscripts,
   markLastExtractedMessageId,
   mergeTranscriptLists,
@@ -72,6 +79,7 @@ interface UseCompanionLiveOptions {
   companionName: string;
   webSearchEnabled: boolean;
   proactiveModeEnabled: boolean;
+  activityTriggers: ActivityTriggerRule[];
   talkingHeadRef: RefObject<TalkingHeadHandle | null>;
   onInitialMemoryLoaded?: (memory: CompanionMemoryData) => void;
 }
@@ -276,6 +284,7 @@ export function useCompanionLive({
   companionName,
   webSearchEnabled,
   proactiveModeEnabled,
+  activityTriggers,
   talkingHeadRef,
   onInitialMemoryLoaded,
 }: UseCompanionLiveOptions) {
@@ -325,6 +334,7 @@ export function useCompanionLive({
   const webSearchEnabledRef = useRef(webSearchEnabled);
   const proactiveModeEnabledRef = useRef(proactiveModeEnabled);
   const prevProactiveModeRef = useRef(proactiveModeEnabled);
+  const activityTriggersRef = useRef<ActivityTriggerRule[]>(activityTriggers);
   const transcriptsRef = useRef<TranscriptEntry[]>(transcripts);
 
   // TalkingHead audio playback sync refs
@@ -364,6 +374,8 @@ export function useCompanionLive({
   const knownWindowNamesRef = useRef<Set<string> | null>(null);
   const pendingWindowContextRef = useRef<string | null>(null);
   const lastWindowPollAtRef = useRef(0);
+  const ruleLastTriggeredAtRef = useRef<Map<string, number>>(new Map());
+  const moodHoldTimerRef = useRef<number | null>(null);
 
   // Transcript streaming accumulators & active request abort controllers
   const pendingInputTextRef = useRef("");
@@ -427,6 +439,10 @@ export function useCompanionLive({
   }, [webSearchEnabled]);
 
   useEffect(() => {
+    activityTriggersRef.current = activityTriggers;
+  }, [activityTriggers]);
+
+  useEffect(() => {
     proactiveModeEnabledRef.current = proactiveModeEnabled;
     if (proactiveModeEnabled) {
       if (proactiveWorkStartAtRef.current === 0) {
@@ -440,6 +456,10 @@ export function useCompanionLive({
     } else {
       proactiveAbortRef.current?.abort();
       proactiveAbortRef.current = null;
+      if (moodHoldTimerRef.current) {
+        window.clearTimeout(moodHoldTimerRef.current);
+        moodHoldTimerRef.current = null;
+      }
       proactiveWorkStartAtRef.current = 0;
       lastBreakReminderAtRef.current = null;
       pendingTransitionStartAtRef.current = null;
@@ -2446,15 +2466,46 @@ export function useCompanionLive({
     ]
   );
 
-  const triggerAutonomousBreakReminder = useCallback(
-    async (elapsedMinutes: number, frame: string | null) => {
+  const applyExpressiveReaction = useCallback(
+    (
+      mood: CompanionMood,
+      gesture: AvatarReactionGesture = "none",
+      holdMs?: number
+    ) => {
+      setAiMood(mood);
+      if (gesture && gesture !== "none") {
+        talkingHeadRef.current?.playReactionGesture(gesture);
+      }
+      if (moodHoldTimerRef.current) {
+        window.clearTimeout(moodHoldTimerRef.current);
+        moodHoldTimerRef.current = null;
+      }
+      const duration = holdMs ?? getHoldDurationMsForMood(mood);
+      if (mood !== "neutral" && duration > 0) {
+        moodHoldTimerRef.current = window.setTimeout(() => {
+          moodHoldTimerRef.current = null;
+          if (!isThinkingRef.current && !headSpeakingRef.current) {
+            setAiMood("neutral");
+          }
+        }, duration);
+      }
+    },
+    [talkingHeadRef]
+  );
+
+  const speakAutonomousPrompt = useCallback(
+    async (
+      prompt: string,
+      frame: string | null,
+      moodHint?: CompanionMood,
+      gestureHint?: AvatarReactionGesture
+    ) => {
       if (!proactiveModeEnabledRef.current) return;
-      const isEn = languageRef.current === "en";
-      const prompt = isEn
-        ? `[AUTONOMOUS BREAK SUGGESTION] The user has been working continuously for about ${elapsedMinutes} minutes. Warmly and naturally suggest taking a short break (stretch, drink water, rest eyes) in 1-2 short sentences.`
-        : `[SUGGESTION DE PAUSE AUTONOME] L'utilisateur travaille en continu depuis environ ${elapsedMinutes} minutes. Suggère-lui chaleureusement et naturellement de faire une courte pause (s'étirer, boire un verre d'eau, reposer ses yeux) en 1 à 2 phrases courtes.`;
 
       lastProactiveSpokenAtRef.current = Date.now();
+      if (moodHint) {
+        applyExpressiveReaction(moodHint, gestureHint ?? "none");
+      }
 
       if (
         isLiveConnectedRef.current &&
@@ -2658,13 +2709,45 @@ export function useCompanionLive({
     },
     [
       appendTranscript,
+      applyExpressiveReaction,
       sendVideoFrameIfConnected,
       streamPcmChunkToAvatar,
       talkingHeadRef,
     ]
   );
 
-  // Autonomous proactive trigger loop (break reminders + Windows open-window & visual screen detection)
+  const triggerAutonomousBreakReminder = useCallback(
+    async (elapsedMinutes: number, frame: string | null) => {
+      const isEn = languageRef.current === "en";
+      const prompt = isEn
+        ? `[AUTONOMOUS BREAK SUGGESTION] The user has been working continuously for about ${elapsedMinutes} minutes. Warmly and naturally suggest taking a short break (stretch, drink water, rest eyes) in 1-2 short sentences.`
+        : `[SUGGESTION DE PAUSE AUTONOME] L'utilisateur travaille en continu depuis environ ${elapsedMinutes} minutes. Suggère-lui chaleureusement et naturellement de faire une courte pause (s'étirer, boire un verre d'eau, reposer ses yeux) en 1 à 2 phrases courtes.`;
+      await speakAutonomousPrompt(prompt, frame, "smile", "nod");
+    },
+    [speakAutonomousPrompt]
+  );
+
+  const triggerScriptedSpokenReaction = useCallback(
+    async (
+      rule: ActivityTriggerRule,
+      matchedText: string,
+      frame: string | null
+    ) => {
+      const isEn = languageRef.current === "en";
+      const customDirective =
+        rule.spokenPrompt?.trim() ||
+        (isEn
+          ? `React warmly and naturally in 1 short sentence to: ${rule.label}.`
+          : `Réagis chaleureusement et naturellement en 1 phrase courte à : ${rule.label}.`);
+      const prompt = isEn
+        ? `[SCRIPTED SOFTWARE TRIGGER: "${rule.label}" — Detected window/context: "${matchedText}"] ${customDirective}`
+        : `[DÉCLENCHEUR LOGICIEL : « ${rule.label} » — Fenêtre/contexte détecté : « ${matchedText} »] ${customDirective}`;
+      await speakAutonomousPrompt(prompt, frame, rule.mood, rule.gesture);
+    },
+    [speakAutonomousPrompt]
+  );
+
+  // Autonomous proactive trigger loop (break reminders + scripted software triggers + visual screen detection)
   useEffect(() => {
     if (!proactiveModeEnabled) return;
 
@@ -2686,7 +2769,7 @@ export function useCompanionLive({
 
       const now = Date.now();
 
-      // Poll open desktop windows in Electron (catches app launches & web-publish title changes even across monitors)
+      // Poll open desktop windows in Electron (catches app launches, media/music/video titles, messaging, social posts)
       const getWinSnapshot = window.electronAPI?.getOpenWindowsSnapshot;
       if (getWinSnapshot && now - lastWindowPollAtRef.current >= 2800) {
         lastWindowPollAtRef.current = now;
@@ -2699,11 +2782,73 @@ export function useCompanionLive({
             const currSet = new Set(currNames);
             if (!knownWindowNamesRef.current) {
               knownWindowNamesRef.current = currSet;
+              const initialVisualMatch = matchActivityTriggerRule(
+                activityTriggersRef.current.filter(
+                  (r) => r.reactionMode === "visual"
+                ),
+                currNames.slice(0, 4),
+                ruleLastTriggeredAtRef.current,
+                Date.now()
+              );
+              if (initialVisualMatch) {
+                ruleLastTriggeredAtRef.current.set(
+                  initialVisualMatch.rule.id,
+                  Date.now()
+                );
+                applyExpressiveReaction(
+                  initialVisualMatch.rule.mood,
+                  initialVisualMatch.rule.gesture
+                );
+              }
               return;
             }
             const added = currNames.filter((n) => !knownWindowNamesRef.current!.has(n));
             knownWindowNamesRef.current = currSet;
             if (added.length > 0) {
+              const evalNow = Date.now();
+              const scriptedMatch = matchActivityTriggerRule(
+                activityTriggersRef.current,
+                added,
+                ruleLastTriggeredAtRef.current,
+                evalNow
+              );
+              if (scriptedMatch) {
+                ruleLastTriggeredAtRef.current.set(
+                  scriptedMatch.rule.id,
+                  evalNow
+                );
+                applyExpressiveReaction(
+                  scriptedMatch.rule.mood,
+                  scriptedMatch.rule.gesture
+                );
+                if (
+                  scriptedMatch.rule.reactionMode === "speak" &&
+                  evalNow - lastUserActivityAtRef.current >= PROACTIVE_USER_QUIET_MS &&
+                  evalNow - lastProactiveSpokenAtRef.current >= PROACTIVE_SPEAK_COOLDOWN_MS &&
+                  !proactiveInFlightRef.current
+                ) {
+                  proactiveInFlightRef.current = true;
+                  void (async () => {
+                    try {
+                      const frame =
+                        (screenVideoRef.current
+                          ? await captureScreenFrameAsync({ force: true })
+                          : null) || latestScreenFrameRef.current;
+                      await triggerScriptedSpokenReaction(
+                        scriptedMatch.rule,
+                        scriptedMatch.matchedText,
+                        frame
+                      );
+                    } finally {
+                      proactiveInFlightRef.current = false;
+                    }
+                  })();
+                } else if (scriptedMatch.rule.reactionMode === "speak") {
+                  pendingWindowContextRef.current = `Scripted trigger (${scriptedMatch.rule.label}): ${scriptedMatch.matchedText}`;
+                }
+                return;
+              }
+
               pendingWindowContextRef.current = `New/changed windows: ${added.slice(0, 4).join(" | ")} (all open: ${currNames.slice(0, 6).join(", ")})`;
             }
           })
@@ -2812,7 +2957,39 @@ export function useCompanionLive({
               previousScreenSummaryRef.current = evaluation.screenSummary;
             }
 
+            // Check if a scripted user rule matches the visual summary / window context
+            const evalNow = Date.now();
+            const scriptedVisualMatch = evaluation.screenSummary
+              ? matchActivityTriggerRule(
+                  activityTriggersRef.current,
+                  [evaluation.screenSummary, windowContextSnapshot].filter(Boolean),
+                  ruleLastTriggeredAtRef.current,
+                  evalNow
+                )
+              : null;
+
+            const catReaction = getReactionForProactiveCategory(evaluation.category);
+            const targetMood: CompanionMood | undefined = scriptedVisualMatch
+              ? scriptedVisualMatch.rule.mood
+              : evaluation.mood && evaluation.mood !== "neutral"
+                ? evaluation.mood
+                : catReaction?.mood;
+            const targetGesture: AvatarReactionGesture = scriptedVisualMatch
+              ? scriptedVisualMatch.rule.gesture
+              : catReaction?.gesture ?? "none";
+
+            if (scriptedVisualMatch) {
+              ruleLastTriggeredAtRef.current.set(
+                scriptedVisualMatch.rule.id,
+                evalNow
+              );
+            }
+
+            const suppressVoiceForVisualRule =
+              scriptedVisualMatch?.rule.reactionMode === "visual";
+
             if (
+              !suppressVoiceForVisualRule &&
               evaluation.shouldSpeak &&
               evaluation.message &&
               proactiveModeEnabledRef.current &&
@@ -2823,11 +3000,22 @@ export function useCompanionLive({
               Date.now() - lastUserActivityAtRef.current >=
                 PROACTIVE_USER_QUIET_MS
             ) {
+              if (targetGesture !== "none") {
+                talkingHeadRef.current?.playReactionGesture(targetGesture);
+              }
               await deliverProactiveUtterance(
                 evaluation.message,
-                evaluation.mood,
+                targetMood || evaluation.mood,
                 frame
               );
+            } else if (
+              targetMood &&
+              targetMood !== "neutral" &&
+              proactiveModeEnabledRef.current &&
+              !isThinkingRef.current &&
+              !headSpeakingRef.current
+            ) {
+              applyExpressiveReaction(targetMood, targetGesture);
             }
           } catch (err) {
             console.warn("[Ava Proactif] Échec analyse proactive :", err);
@@ -2844,11 +3032,14 @@ export function useCompanionLive({
 
     return () => window.clearInterval(timerId);
   }, [
+    applyExpressiveReaction,
     captureScreenFrameAsync,
     deliverProactiveUtterance,
     isConnecting,
     proactiveModeEnabled,
+    talkingHeadRef,
     triggerAutonomousBreakReminder,
+    triggerScriptedSpokenReaction,
   ]);
 
   // Automatically reconnect active Gemini Live session if language, voice, or autonomous mode switches mid-call
@@ -2877,11 +3068,22 @@ export function useCompanionLive({
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      if (moodHoldTimerRef.current) {
+        window.clearTimeout(moodHoldTimerRef.current);
+        moodHoldTimerRef.current = null;
+      }
       stopLiveSession();
       stopScreenShare();
       playerRef.current?.dispose();
     };
   }, [stopLiveSession, stopScreenShare]);
+
+  const triggerActivityReactionPreview = useCallback(
+    (mood: CompanionMood, gesture: AvatarReactionGesture) => {
+      applyExpressiveReaction(mood, gesture, 8000);
+    },
+    [applyExpressiveReaction]
+  );
 
   return {
     isLiveConnected,
@@ -2918,5 +3120,6 @@ export function useCompanionLive({
     toggleSpeakTextReplies,
     handleHeadSpeechStateChange,
     handleHeadAudioLevelChange,
+    triggerActivityReactionPreview,
   };
 }

@@ -1017,28 +1017,34 @@ Previous screen summary: ${params.previousScreenSummary ? `"${params.previousScr
 Recent autonomous comments you already said (never repeat similar remarks):
 ${recentList || "- (none)"}${avoidLineEn}
 
-Analyze this new screen/window state and decide if you should speak up spontaneously right now.
-Respond with shouldSpeak=true ONLY for clear, notable transitions or moments:
-1. "app_opened": The user just launched or switched to a distinct new application, creative tool, IDE, browser workspace, or software compared to the previous summary/windows.
-2. "web_published": The user just published, uploaded, posted, or deployed a video, article, social post, or project on the web (e.g., YouTube/TikTok/social publish confirmation, upload complete, deploy live) — offer warm encouragement or congratulations!
-3. "milestone": A notable achievement, build completion, or visible hurdle where brief, friendly encouragement is genuinely welcome.
+Analyze this new screen/window state and choose both the companion's visible facial expression (mood) and whether to speak up spontaneously right now.
+Always pick the best matching "category" and "mood" from:
+- "music_listening" -> mood "joyful" (Spotify, Deezer, Apple Music, music player): visible joy, usually shouldSpeak=false so you don't talk over the music unless freshly launched.
+- "messaging_opened" -> mood "curious" (email, Slack, Discord, WhatsApp, Teams, messaging): visible curiosity, usually shouldSpeak=false unless a clear greeting/comment makes sense.
+- "video_watching" -> mood "relaxed" (YouTube video, Netflix, Twitch, VLC, video playback): relaxed calm expression, shouldSpeak=false so you don't interrupt playback.
+- "social_post" / "web_published" -> mood "enthusiastic" (posting, uploading, or publishing on social media, YouTube Studio, LinkedIn, Instagram, TikTok, X): set shouldSpeak=true and congratulate warmly!
+- "app_opened" -> mood "curious" or "smile" (just launched a distinct new creative tool, IDE, or software): set shouldSpeak=true for major new launches.
+- "milestone" -> mood "smile" or "enthusiastic" (build complete, clear milestone): set shouldSpeak=true.
+- "none" -> mood "neutral" (routine scrolling, reading, unchanged screen): shouldSpeak=false, message="".
 
-Set shouldSpeak=false ("none", message="") for routine browsing, normal scrolling, reading text, video playback in progress, minor UI changes, or repeating the same context as Previous screen summary.
-Style rule: Use rich, varied, idiomatic English. Never reuse stock openers like "Oh, you just opened..." or "Good luck!" or "Awesome!". Vary sentence structure (a playful detail, crisp question, or vivid observation).
+Style rule (when shouldSpeak=true): Use rich, varied, idiomatic English. Never reuse stock openers like "Oh, you just opened..." or "Good luck!" or "Awesome!". Vary sentence structure (a playful detail, crisp question, or vivid observation).
 Keep "message" to 1 or 2 natural, warm spoken sentences in English (no bullet points, no markdown, no prefixes, no mood tags). Always fill "screenSummary" with a short 4-10 word description of the current main window/activity.`
     : `Tu es ${params.companionName}, une présence IA de bureau autonome qui observe l'ordinateur de l'utilisateur.
 Résumé précédent de l'écran : ${params.previousScreenSummary ? `"${params.previousScreenSummary}"` : "(aucun pour l'instant)"}${windowSection}
 Tes dernières remarques autonomes (ne répète jamais une remarque similaire) :
 ${recentList || "- (aucune)"}${avoidLineFr}
 
-Analyse cette nouvelle capture/fenêtre et décide s'il est pertinent de prendre la parole spontanément maintenant.
-Réponds shouldSpeak=true UNIQUEMENT lors d'un événement clair et marquant :
-1. "app_opened" : L'utilisateur vient d'ouvrir ou de basculer vers une nouvelle application, un logiciel, un outil créatif, un éditeur de code ou un nouvel espace par rapport au résumé précédent ou aux fenêtres précédentes.
-2. "web_published" : L'utilisateur vient de publier, mettre en ligne, téléverser ou poster une vidéo, un article, un message ou un projet sur le web (confirmation de publication YouTube/TikTok/réseaux sociaux, upload terminé, déploiement réussi) — encourage-le ou félicite-le chaleureusement !
-3. "milestone" : Une étape notable, une réussite visible ou un moment où un bref encouragement bienveillant est vraiment utile.
+Analyse cette nouvelle capture/fenêtre et choisis à la fois l'expression faciale visible ("mood") la plus réaliste et s'il faut prendre la parole maintenant ("shouldSpeak").
+Choisis toujours la meilleure paire "category" et "mood" :
+- "music_listening" -> mood "joyful" (Spotify, Deezer, Apple Music, lecteur audio) : joie visible, mets de préférence shouldSpeak=false pour ne pas couper la musique.
+- "messaging_opened" -> mood "curious" (boîte mail, Outlook, Gmail, Discord, WhatsApp, Teams, Slack) : curiosité visible, shouldSpeak=false sauf si une remarque brève est vraiment bienvenue.
+- "video_watching" -> mood "relaxed" (YouTube en lecture, Netflix, Twitch, VLC, vidéo) : air détendu, shouldSpeak=false pour ne pas déranger le visionnage.
+- "social_post" / "web_published" -> mood "enthusiastic" (publication, upload ou post sur réseaux sociaux, YouTube Studio, Instagram, TikTok, LinkedIn, X) : mets shouldSpeak=true et réagis avec enthousiasme !
+- "app_opened" -> mood "curious" ou "smile" (ouverture d'un nouveau logiciel, éditeur ou outil créatif par rapport au résumé précédent) : shouldSpeak=true si c'est un vrai changement marquant.
+- "milestone" -> mood "smile" ou "enthusiastic" (étape réussie, déploiement, compilation terminée) : shouldSpeak=true.
+- "none" -> mood "neutral" (navigation ordinaire, défilement ou écran inchangé) : shouldSpeak=false, message="".
 
-Mets shouldSpeak=false ("none", message="") pour une navigation ordinaire, un simple défilement, de la lecture, une vidéo déjà en cours ou si le contexte principal n'a pas vraiment changé.
-Consigne de style : Emploie un français riche, naturel et varié. Évite les tournures répétitives (« Oh, tu viens d'ouvrir... », « Bon courage ! », « Bravo pour... », « C'est super »). Change d'angle (question complice, détail visuel précis, clin d'œil léger, vocabulaire expressif).
+Consigne de style (si shouldSpeak=true) : Emploie un français riche, naturel et varié. Évite les tournures répétitives (« Oh, tu viens d'ouvrir... », « Bon courage ! », « Bravo pour... », « C'est super »). Change d'angle (question complice, détail visuel précis, clin d'œil léger, vocabulaire expressif).
 Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en français (sans puces, sans markdown, sans balise [humeur:...]). Remplis toujours "screenSummary" avec une description courte (4 à 10 mots) de l'activité/application principale visible.`;
 
   const parts: Array<
@@ -1103,6 +1109,10 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
     "web_published",
     "break_reminder",
     "milestone",
+    "music_listening",
+    "messaging_opened",
+    "video_watching",
+    "social_post",
     "none",
   ]);
   const allowedMoods = new Set<CompanionMood>([
@@ -1112,6 +1122,10 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
     "smile",
     "surprised",
     "teasing",
+    "joyful",
+    "curious",
+    "relaxed",
+    "enthusiastic",
   ]);
 
   const rawCat = String(parsed.category) as ProactiveCategory;
@@ -1119,17 +1133,40 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
     ? rawCat
     : "none";
   const rawMood = String(parsed.mood) as CompanionMood;
-  const mood: CompanionMood = allowedMoods.has(rawMood) ? rawMood : "smile";
+  const mood: CompanionMood = allowedMoods.has(rawMood)
+    ? rawMood
+    : shouldSpeakDefaultMood(category);
   const message = String(parsed.message ?? "").trim();
   const shouldSpeak = Boolean(parsed.shouldSpeak) && message.length > 0;
+  const keepSilentCategory =
+    category === "music_listening" ||
+    category === "messaging_opened" ||
+    category === "video_watching" ||
+    category === "social_post";
 
   return {
     shouldSpeak,
-    category: shouldSpeak ? category : "none",
+    category: shouldSpeak || keepSilentCategory ? category : "none",
     screenSummary: String(parsed.screenSummary ?? "").trim().slice(0, 140),
     mood,
     message: shouldSpeak ? message : "",
   };
+}
+
+function shouldSpeakDefaultMood(category: ProactiveCategory): CompanionMood {
+  switch (category) {
+    case "music_listening":
+      return "joyful";
+    case "messaging_opened":
+      return "curious";
+    case "video_watching":
+      return "relaxed";
+    case "social_post":
+    case "web_published":
+      return "enthusiastic";
+    default:
+      return "smile";
+  }
 }
 
 export async function directSpeakProactiveText(params: {
