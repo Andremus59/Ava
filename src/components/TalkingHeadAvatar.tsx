@@ -15,7 +15,7 @@ import {
 } from "@met4citizen/talkinghead";
 import { LipsyncFr } from "@met4citizen/talkinghead/modules/lipsync-fr.mjs";
 import { LipsyncEn } from "@met4citizen/talkinghead/modules/lipsync-en.mjs";
-import playbackWorkletUrl from "@met4citizen/talkinghead/modules/playback-worklet.js?url";
+import playbackWorkletUrl from "../worklets/smooth-playback-worklet.js?url";
 import { AlertTriangle, Loader2, RotateCcw } from "lucide-react";
 import type {
   AvatarFraming,
@@ -25,6 +25,10 @@ import type {
   CompanionMood,
   CompanionState,
 } from "../types/companion";
+import {
+  createPlaybackAudioContext,
+  PcmStreamNormalizer,
+} from "../utils/audioUtils";
 import { DEFAULT_GLB_MODEL_URL, FALLBACK_PORTRAIT_URL } from "../utils/storage";
 import { MOOD_LABELS, STATE_LABELS, UI_COPY } from "../utils/i18n";
 import {
@@ -99,29 +103,6 @@ function base64ToArrayBuffer(base64: string): ArrayBuffer {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes.buffer;
-}
-
-function resamplePcm16Buffer(
-  inputBuffer: ArrayBuffer,
-  fromRate: number,
-  toRate: number
-): ArrayBuffer {
-  if (fromRate === toRate || inputBuffer.byteLength < 4) {
-    return inputBuffer;
-  }
-  const input = new Int16Array(inputBuffer);
-  const ratio = toRate / fromRate;
-  const outputLength = Math.max(1, Math.round(input.length * ratio));
-  const output = new Int16Array(outputLength);
-  for (let i = 0; i < outputLength; i++) {
-    const srcPos = i / ratio;
-    const idx = Math.floor(srcPos);
-    const frac = srcPos - idx;
-    const s0 = input[Math.min(idx, input.length - 1)];
-    const s1 = input[Math.min(idx + 1, input.length - 1)];
-    output[i] = Math.round(s0 + (s1 - s0) * frac);
-  }
-  return output.buffer;
 }
 
 function detectWebGLSupport(): { supported: boolean; isSoftware: boolean } {
@@ -564,6 +545,11 @@ export const TalkingHeadAvatar = forwardRef<
   const lastReportedSpeakingRef = useRef(false);
   const lastReportedLevelRef = useRef(0);
   const streamInitPromiseRef = useRef<Promise<boolean> | null>(null);
+  const streamOpChainRef = useRef<Promise<void>>(Promise.resolve());
+  const streamEpochRef = useRef(0);
+  const pcmNormalizerRef = useRef<PcmStreamNormalizer>(
+    new PcmStreamNormalizer(24000)
+  );
   const realtimeMouthActiveRef = useRef(false);
 
   const [isLoading, setIsLoading] = useState(true);
@@ -731,29 +717,44 @@ export const TalkingHeadAvatar = forwardRef<
   useImperativeHandle(
     ref,
     () => ({
-      streamPcmBase64: async (base64: string) => {
-        const ready = await ensureStreamingReady();
-        const head = headRef.current;
-        if (!ready || !head || !head.isStreaming) return;
+      streamPcmBase64: (base64: string) => {
+        const epoch = streamEpochRef.current;
+        const nextOp = streamOpChainRef.current.then(async () => {
+          if (epoch !== streamEpochRef.current) return;
+          const ready = await ensureStreamingReady();
+          if (epoch !== streamEpochRef.current) return;
+          const head = headRef.current;
+          if (!ready || !head || !head.isStreaming) {
+            throw new Error("3D avatar streaming unavailable");
+          }
 
-        const rawBuf = base64ToArrayBuffer(base64);
-        if (rawBuf.byteLength === 0) return;
-        const targetRate = head.audioCtx.sampleRate || 24000;
-        const buf =
-          targetRate !== 24000
-            ? resamplePcm16Buffer(rawBuf, 24000, targetRate)
-            : rawBuf;
-        head.streamAudio({ audio: buf });
+          const targetRate = head.audioCtx.sampleRate || 24000;
+          const buf = pcmNormalizerRef.current.pushBase64(base64, targetRate);
+          if (buf.byteLength === 0) return;
+          head.streamAudio({ audio: buf });
+        });
+        streamOpChainRef.current = nextOp.catch(() => undefined);
+        return nextOp;
       },
 
       notifyStreamEnd: () => {
-        const head = headRef.current;
-        if (head && head.isStreaming) {
-          head.streamNotifyEnd();
-        }
+        const epoch = streamEpochRef.current;
+        streamOpChainRef.current = streamOpChainRef.current
+          .then(async () => {
+            if (epoch !== streamEpochRef.current) return;
+            pcmNormalizerRef.current.reset();
+            const head = headRef.current;
+            if (head && head.isStreaming) {
+              head.streamNotifyEnd();
+            }
+          })
+          .catch(() => undefined);
       },
 
       speakWavBase64: async (wavBase64: string) => {
+        streamEpochRef.current += 1;
+        pcmNormalizerRef.current.reset();
+
         const head = headRef.current;
         if (!head || !isAvatarReadyRef.current) {
           throw new Error("3D avatar not ready");
@@ -781,6 +782,9 @@ export const TalkingHeadAvatar = forwardRef<
       },
 
       stopSpeaking: () => {
+        streamEpochRef.current += 1;
+        pcmNormalizerRef.current.reset();
+
         const head = headRef.current;
         if (!head) return;
 
@@ -896,15 +900,10 @@ export const TalkingHeadAvatar = forwardRef<
       return;
     }
 
-    let createdAudioCtx: AudioContext | null = null;
-    try {
-      createdAudioCtx = new AudioContext({ sampleRate: 24000 });
-    } catch {
-      createdAudioCtx = new AudioContext();
-    }
+    const createdAudioCtx = createPlaybackAudioContext(24000);
 
     const dpr = window.devicePixelRatio || 1;
-    const targetRatio = webglCheck.isSoftware ? 1 : Math.min(2, dpr);
+    const targetRatio = webglCheck.isSoftware ? 1 : Math.min(1.5, dpr);
     const modelPixelRatio = targetRatio / dpr;
 
     let head: TalkingHead;
@@ -912,6 +911,7 @@ export const TalkingHeadAvatar = forwardRef<
       head = new TalkingHead(container, {
         lipsyncLang: languageRef.current,
         lipsyncModules: [],
+        dracoEnabled: false,
         pcmSampleRate: 24000,
         audioCtx: createdAudioCtx,
         modelPixelRatio,
@@ -1090,6 +1090,8 @@ export const TalkingHeadAvatar = forwardRef<
     headRef.current = head;
 
     return () => {
+      streamEpochRef.current += 1;
+      pcmNormalizerRef.current.reset();
       loadTokenRef.current += 1;
       isAvatarReadyRef.current = false;
       fillLightRef.current = null;

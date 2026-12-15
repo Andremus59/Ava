@@ -1,9 +1,6 @@
-import {
+import type {
   GoogleGenAI,
-  Modality,
-  ThinkingLevel,
-  Type,
-  type LiveServerMessage,
+  LiveServerMessage,
 } from "@google/genai";
 import type {
   CompanionLanguage,
@@ -88,11 +85,21 @@ export function shouldUseDirectGeminiClient(): boolean {
   return isFileProtocol() && !getApiBaseUrl();
 }
 
-export function createDirectAiClient(beta = false): GoogleGenAI {
+let genAiSdkPromise: Promise<typeof import("@google/genai")> | null = null;
+
+export function loadGenAiSdk(): Promise<typeof import("@google/genai")> {
+  if (!genAiSdkPromise) {
+    genAiSdkPromise = import("@google/genai");
+  }
+  return genAiSdkPromise;
+}
+
+export async function createDirectAiClient(beta = false): Promise<GoogleGenAI> {
   const apiKey = getClientGeminiApiKey();
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY_MISSING");
   }
+  const { GoogleGenAI } = await loadGenAiSdk();
   return new GoogleGenAI({
     apiKey,
     ...(beta ? { apiVersion: "v1beta" } : {}),
@@ -416,7 +423,10 @@ export async function runClientWebSearchForDirectMode(
 
   if (Date.now() >= clientSearchCooldownUntil) {
     try {
-      const searchAi = createDirectAiClient(false);
+      const [{ ThinkingLevel }, searchAi] = await Promise.all([
+        loadGenAiSdk(),
+        createDirectAiClient(false),
+      ]);
       const groundingRes = await searchAi.models.generateContent({
         model: "gemini-3.1-flash-lite",
         contents: trimmed,
@@ -515,7 +525,10 @@ export async function directStreamChat(params: {
   searchEntryPoint: SearchEntryPointChip[];
   webSearchNotice?: string;
 }> {
-  const ai = createDirectAiClient(false);
+  const [{ ThinkingLevel }, ai] = await Promise.all([
+    loadGenAiSdk(),
+    createDirectAiClient(false),
+  ]);
   const contents: Array<{
     role: "user" | "model";
     parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }>;
@@ -686,7 +699,10 @@ export async function directChatLiveTurn(params: {
     }
   }
 
-  const liveAi = createDirectAiClient(true);
+  const [{ Modality }, liveAi] = await Promise.all([
+    loadGenAiSdk(),
+    createDirectAiClient(true),
+  ]);
   let fullTranscript = "";
   let hasSentAudio = false;
   let sessionRef: Awaited<ReturnType<GoogleGenAI["live"]["connect"]>> | null =
@@ -694,6 +710,8 @@ export async function directChatLiveTurn(params: {
 
   await new Promise<void>((resolve, reject) => {
     let settled = false;
+    let audioChain: Promise<void> = Promise.resolve();
+
     const onAbort = () => {
       try {
         sessionRef?.close();
@@ -734,8 +752,11 @@ export async function directChatLiveTurn(params: {
       } catch {
         // Ignore
       }
-      if (err) reject(err);
-      else resolve();
+      if (err) {
+        reject(err);
+      } else {
+        void audioChain.finally(() => resolve());
+      }
     };
 
     liveAi.live
@@ -758,7 +779,13 @@ export async function directChatLiveTurn(params: {
             for (const part of content?.modelTurn?.parts ?? []) {
               if (part.inlineData?.data) {
                 hasSentAudio = true;
-                void params.onPcmBase64(part.inlineData.data);
+                const pcm = part.inlineData.data;
+                audioChain = audioChain
+                  .then(() => {
+                    if (params.signal.aborted) return;
+                    return params.onPcmBase64(pcm);
+                  })
+                  .catch(() => undefined);
               }
             }
             if (content?.outputTranscription?.text) {
@@ -844,7 +871,10 @@ export async function directPreviewVoice(params: {
   signal: AbortSignal;
   onPcmBase64: (pcmBase64: string) => Promise<void>;
 }): Promise<void> {
-  const liveAi = createDirectAiClient(true);
+  const [{ Modality }, liveAi] = await Promise.all([
+    loadGenAiSdk(),
+    createDirectAiClient(true),
+  ]);
   const samplePrompt =
     params.language === "fr"
       ? `Dis naturellement et chaleureusement en une courte phrase : « Coucou, je suis ${params.companionName}, ravie de discuter avec toi ! »`
@@ -855,6 +885,8 @@ export async function directPreviewVoice(params: {
 
   await new Promise<void>((resolve, reject) => {
     let settled = false;
+    let audioChain: Promise<void> = Promise.resolve();
+
     const finish = (err?: unknown) => {
       if (settled) return;
       settled = true;
@@ -863,8 +895,11 @@ export async function directPreviewVoice(params: {
       } catch {
         // Ignore
       }
-      if (err) reject(err);
-      else resolve();
+      if (err) {
+        reject(err);
+      } else {
+        void audioChain.finally(() => resolve());
+      }
     };
 
     const onAbort = () => finish(new DOMException("Aborted", "AbortError"));
@@ -890,7 +925,13 @@ export async function directPreviewVoice(params: {
             if (params.signal.aborted) return;
             for (const part of msg.serverContent?.modelTurn?.parts ?? []) {
               if (part.inlineData?.data) {
-                void params.onPcmBase64(part.inlineData.data);
+                const pcm = part.inlineData.data;
+                audioChain = audioChain
+                  .then(() => {
+                    if (params.signal.aborted) return;
+                    return params.onPcmBase64(pcm);
+                  })
+                  .catch(() => undefined);
               }
             }
             if (msg.serverContent?.turnComplete) {
@@ -980,7 +1021,10 @@ export async function directEvaluateProactiveScreen(params: {
     };
   }
 
-  const ai = createDirectAiClient(false);
+  const [{ ThinkingLevel, Type }, ai] = await Promise.all([
+    loadGenAiSdk(),
+    createDirectAiClient(false),
+  ]);
   const isEn = params.language === "en";
   const recentList = params.recentProactiveMessages
     .slice(-5)
@@ -1180,7 +1224,10 @@ export async function directSpeakProactiveText(params: {
   const cleanMessage = params.message.trim();
   if (!cleanMessage) return;
 
-  const liveAi = createDirectAiClient(true);
+  const [{ Modality }, liveAi] = await Promise.all([
+    loadGenAiSdk(),
+    createDirectAiClient(true),
+  ]);
   const speechPrompt =
     params.language === "en"
       ? `Speak this spontaneous line aloud warmly and naturally, with no extra intro or explanation: "${cleanMessage}"`
@@ -1192,6 +1239,7 @@ export async function directSpeakProactiveText(params: {
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     let timeoutId = 0;
+    let audioChain: Promise<void> = Promise.resolve();
 
     const finish = (err?: unknown) => {
       if (settled) return;
@@ -1203,8 +1251,11 @@ export async function directSpeakProactiveText(params: {
       } catch {
         // Ignore
       }
-      if (err) reject(err);
-      else resolve();
+      if (err) {
+        reject(err);
+      } else {
+        void audioChain.finally(() => resolve());
+      }
     };
 
     const onAbort = () => finish(new DOMException("Aborted", "AbortError"));
@@ -1235,7 +1286,13 @@ export async function directSpeakProactiveText(params: {
             if (params.signal.aborted) return;
             for (const part of msg.serverContent?.modelTurn?.parts ?? []) {
               if (part.inlineData?.data) {
-                void params.onPcmBase64(part.inlineData.data);
+                const pcm = part.inlineData.data;
+                audioChain = audioChain
+                  .then(() => {
+                    if (params.signal.aborted) return;
+                    return params.onPcmBase64(pcm);
+                  })
+                  .catch(() => undefined);
               }
             }
             if (msg.serverContent?.turnComplete) {
@@ -1271,7 +1328,10 @@ export async function directExtractMemory(params: {
   companionName: string;
   language: CompanionLanguage;
 }): Promise<{ newFacts: string[]; sessionSummary: string }> {
-  const ai = createDirectAiClient(false);
+  const [{ ThinkingLevel, Type }, ai] = await Promise.all([
+    loadGenAiSdk(),
+    createDirectAiClient(false),
+  ]);
   const isEn = params.language === "en";
   const dialogue = params.transcript
     .slice(-40)

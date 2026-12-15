@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AlertCircle, Globe, X, Zap } from "lucide-react";
 import {
   TalkingHeadAvatar,
@@ -6,9 +14,14 @@ import {
 } from "./components/TalkingHeadAvatar";
 import { ControlDock } from "./components/ControlDock";
 import { ScreenWatchIndicator } from "./components/ScreenWatchIndicator";
-import { SettingsDrawer } from "./components/SettingsDrawer";
 import { SubtitleBar } from "./components/SubtitleBar";
 import { useCompanionLive } from "./hooks/useCompanionLive";
+
+const SettingsDrawer = lazy(() =>
+  import("./components/SettingsDrawer").then((m) => ({
+    default: m.SettingsDrawer,
+  }))
+);
 import type {
   AvatarModelConfig,
   BackdropMode,
@@ -1433,42 +1446,46 @@ export default function App() {
         </>
       )}
 
-      {/* Customization & Memory Slide-Over Drawer (closed by default) */}
-      <SettingsDrawer
-        isOpen={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        settings={settings}
-        onUpdateSettings={setSettings}
-        memory={memory}
-        onUpdateMemory={setMemory}
-        models={models}
-        activeModel={activeModel}
-        onSelectModel={handleSelectModel}
-        onApplyCustomModelUrl={handleApplyCustomModelUrl}
-        onUploadLocalGlb={handleUploadLocalGlb}
-        onDeleteLocalModel={handleDeleteLocalModel}
-        onResetDefaultModel={handleResetDefaultModel}
-        manualMood={manualMood}
-        activeMood={activeMood}
-        onSelectManualMood={setManualMood}
-        shapeKeyInfo={shapeKeyInfo}
-        shapeKeyOverrides={shapeKeyOverrides}
-        onChangeShapeKeyOverride={handleChangeShapeKeyOverride}
-        onResetShapeKeyOverrides={handleResetShapeKeyOverrides}
-        systemInstructionPreview={systemInstruction}
-        transcripts={transcripts}
-        onClearMemory={handleClearMemory}
-        onResetAll={handleResetAll}
-        isLiveConnected={isLiveConnected}
-        onPreviewVoice={(v) => void previewVoice(v)}
-        previewingVoice={previewingVoice}
-        onTestActivityReaction={(mood, gesture) => {
-          setManualMood(null);
-          triggerActivityReactionPreview(mood, gesture);
-        }}
-        onHoverEnter={onSettingsEnter}
-        onHoverLeave={onSettingsLeave}
-      />
+      {/* Customization & Memory Slide-Over Drawer (lazy-loaded on demand) */}
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsDrawer
+            isOpen={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            settings={settings}
+            onUpdateSettings={setSettings}
+            memory={memory}
+            onUpdateMemory={setMemory}
+            models={models}
+            activeModel={activeModel}
+            onSelectModel={handleSelectModel}
+            onApplyCustomModelUrl={handleApplyCustomModelUrl}
+            onUploadLocalGlb={handleUploadLocalGlb}
+            onDeleteLocalModel={handleDeleteLocalModel}
+            onResetDefaultModel={handleResetDefaultModel}
+            manualMood={manualMood}
+            activeMood={activeMood}
+            onSelectManualMood={setManualMood}
+            shapeKeyInfo={shapeKeyInfo}
+            shapeKeyOverrides={shapeKeyOverrides}
+            onChangeShapeKeyOverride={handleChangeShapeKeyOverride}
+            onResetShapeKeyOverrides={handleResetShapeKeyOverrides}
+            systemInstructionPreview={systemInstruction}
+            transcripts={transcripts}
+            onClearMemory={handleClearMemory}
+            onResetAll={handleResetAll}
+            isLiveConnected={isLiveConnected}
+            onPreviewVoice={(v) => void previewVoice(v)}
+            previewingVoice={previewingVoice}
+            onTestActivityReaction={(mood, gesture) => {
+              setManualMood(null);
+              triggerActivityReactionPreview(mood, gesture);
+            }}
+            onHoverEnter={onSettingsEnter}
+            onHoverLeave={onSettingsLeave}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

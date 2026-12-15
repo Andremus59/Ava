@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import {
-  Modality,
-  Type,
-  type FunctionDeclaration,
-  type GoogleGenAI,
-  type LiveServerMessage,
+import type {
+  FunctionDeclaration,
+  GoogleGenAI,
+  LiveServerMessage,
 } from "@google/genai";
 import type { TalkingHeadHandle } from "../components/TalkingHeadAvatar";
 import type {
@@ -37,6 +35,7 @@ import {
   directStreamChat,
   formatTransportError,
   formatWebSocketCloseDetail,
+  loadGenAiSdk,
   runClientWebSearchForDirectMode,
   shouldUseDirectGeminiClient,
 } from "../utils/apiTransport";
@@ -55,22 +54,24 @@ import {
   saveTranscripts,
 } from "../utils/storage";
 
-const CLIENT_SEARCH_WEB_TOOL: FunctionDeclaration = {
-  name: "search_web",
-  description:
-    "Search the live web ONLY when the user explicitly requests a web lookup or asks for weather, recent news, live sports scores, current prices/rates, or verifiable real-time facts. NEVER call this for normal conversation, personal/memory chat, creative writing, coding help, or screen questions.",
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      query: {
-        type: Type.STRING,
-        description:
-          "Specific search keywords including subject, city, team, or topic",
+function buildClientSearchWebTool(TypeEnum: typeof import("@google/genai").Type): FunctionDeclaration {
+  return {
+    name: "search_web",
+    description:
+      "Search the live web ONLY when the user explicitly requests a web lookup or asks for weather, recent news, live sports scores, current prices/rates, or verifiable real-time facts. NEVER call this for normal conversation, personal/memory chat, creative writing, coding help, or screen questions.",
+    parameters: {
+      type: TypeEnum.OBJECT,
+      properties: {
+        query: {
+          type: TypeEnum.STRING,
+          description:
+            "Specific search keywords including subject, city, team, or topic",
+        },
       },
+      required: ["query"],
     },
-    required: ["query"],
-  },
-};
+  };
+}
 
 interface UseCompanionLiveOptions {
   systemInstruction: string;
@@ -320,6 +321,8 @@ export function useCompanionLive({
   const manualLiveStopRef = useRef(false);
   const serverLiveErrorRef = useRef(false);
   const playerRef = useRef<LiveAudioPlayer | null>(null);
+  const liveAudioChainRef = useRef<Promise<void>>(Promise.resolve());
+  const liveTurnEpochRef = useRef(0);
   const inputCtxRef = useRef<AudioContext | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
@@ -424,16 +427,26 @@ export function useCompanionLive({
       );
     }
     if (isLiveConnectedRef.current && directLiveSessionRef.current) {
-      try {
-        directLiveSessionRef.current.sendContextUpdate({
-          tools: {
-            tools: webSearchEnabled
-              ? [{ functionDeclarations: [CLIENT_SEARCH_WEB_TOOL] }]
-              : [],
-          },
-        });
-      } catch {
-        // Ignore if mid-call tool update is unsupported on active direct session
+      const activeSession = directLiveSessionRef.current;
+      if (webSearchEnabled) {
+        void loadGenAiSdk()
+          .then(({ Type }) => {
+            if (directLiveSessionRef.current !== activeSession) return;
+            activeSession.sendContextUpdate({
+              tools: {
+                tools: [{ functionDeclarations: [buildClientSearchWebTool(Type)] }],
+              },
+            });
+          })
+          .catch(() => undefined);
+      } else {
+        try {
+          activeSession.sendContextUpdate({
+            tools: { tools: [] },
+          });
+        } catch {
+          // Ignore if mid-call tool update is unsupported on active direct session
+        }
       }
     }
   }, [webSearchEnabled]);
@@ -632,8 +645,9 @@ export function useCompanionLive({
     let rafId = 0;
     let lastState: CompanionState | null = null;
     let lastLevel = -1;
+    let lastLevelSentAt = 0;
 
-    const tick = () => {
+    const tick = (nowMs: number) => {
       const player = playerRef.current;
       let nextState: CompanionState;
       let nextLevel: number;
@@ -659,11 +673,13 @@ export function useCompanionLive({
         lastState = nextState;
         setCompanionState(nextState);
       }
+      const isZeroReset = nextLevel === 0 && lastLevel !== 0;
       if (
-        Math.abs(nextLevel - lastLevel) > 0.015 ||
-        (nextLevel === 0 && lastLevel !== 0)
+        isZeroReset ||
+        (nowMs - lastLevelSentAt >= 48 && Math.abs(nextLevel - lastLevel) > 0.03)
       ) {
         lastLevel = nextLevel;
+        lastLevelSentAt = nowMs;
         setAudioLevel(nextLevel);
       }
 
@@ -892,6 +908,11 @@ export function useCompanionLive({
     [talkingHeadRef]
   );
 
+  const notifyAvatarStreamEnd = useCallback(() => {
+    talkingHeadRef.current?.notifyStreamEnd();
+    playerRef.current?.notifyStreamEnd();
+  }, [talkingHeadRef]);
+
   const stopLiveSession = useCallback(() => {
     manualLiveStopRef.current = true;
     chatAbortRef.current?.abort();
@@ -933,6 +954,7 @@ export function useCompanionLive({
       }
     }
 
+    liveTurnEpochRef.current += 1;
     cleanupAudioInput();
     talkingHeadRef.current?.stopSpeaking();
     playerRef.current?.clear();
@@ -1058,14 +1080,13 @@ export function useCompanionLive({
 
     const handleLiveAudioOut = (pcmBase64: string) => {
       isThinkingRef.current = false;
-      const head = talkingHeadRef.current;
-      if (head) {
-        void head.streamPcmBase64(pcmBase64).catch(() => {
-          playerRef.current?.enqueuePcmBase64(pcmBase64);
-        });
-      } else {
-        playerRef.current?.enqueuePcmBase64(pcmBase64);
-      }
+      const epoch = liveTurnEpochRef.current;
+      liveAudioChainRef.current = liveAudioChainRef.current
+        .then(async () => {
+          if (epoch !== liveTurnEpochRef.current) return;
+          await streamPcmChunkToAvatar(pcmBase64);
+        })
+        .catch(() => undefined);
     };
 
     const handleInputTranscript = (txt: string) => {
@@ -1113,6 +1134,7 @@ export function useCompanionLive({
     };
 
     const handleInterrupted = () => {
+      liveTurnEpochRef.current += 1;
       talkingHeadRef.current?.stopSpeaking();
       playerRef.current?.clear();
       headSpeakingRef.current = false;
@@ -1122,7 +1144,13 @@ export function useCompanionLive({
     };
 
     const handleTurnComplete = () => {
-      talkingHeadRef.current?.notifyStreamEnd();
+      const epoch = liveTurnEpochRef.current;
+      liveAudioChainRef.current = liveAudioChainRef.current
+        .then(() => {
+          if (epoch !== liveTurnEpochRef.current) return;
+          notifyAvatarStreamEnd();
+        })
+        .catch(() => undefined);
       isThinkingRef.current = false;
       flushPendingTranscripts();
 
@@ -1158,7 +1186,11 @@ export function useCompanionLive({
     // 2A. Standalone Electron file:// mode (no backend URL): direct @google/genai Live session
     if (shouldUseDirectGeminiClient()) {
       try {
-        const liveAi = createDirectAiClient(true);
+        const [{ Modality, Type }, liveAi] = await Promise.all([
+          loadGenAiSdk(),
+          createDirectAiClient(true),
+        ]);
+        const clientSearchWebTool = buildClientSearchWebTool(Type);
         let ready = false;
         let useSearchTool = webSearchEnabledRef.current;
         let useNativeProactivity = proactiveModeEnabledRef.current;
@@ -1182,7 +1214,7 @@ export function useCompanionLive({
                 ? { proactivity: { proactiveAudio: true, proactiveVideo: true } }
                 : {}),
               ...(withTool
-                ? { tools: [{ functionDeclarations: [CLIENT_SEARCH_WEB_TOOL] }] }
+                ? { tools: [{ functionDeclarations: [clientSearchWebTool] }] }
                 : {}),
               systemInstruction: buildLiveInstructionWithRecentHistory(
                 systemInstructionRef.current,
@@ -1538,8 +1570,10 @@ export function useCompanionLive({
     captureScreenFrameAsync,
     flushPendingTranscripts,
     isConnecting,
+    notifyAvatarStreamEnd,
     sendVideoFrameIfConnected,
     stopLiveSession,
+    streamPcmChunkToAvatar,
     talkingHeadRef,
   ]);
 
@@ -1852,7 +1886,7 @@ export function useCompanionLive({
               },
             });
             if (audioChunks > 0 && !chatAbort.signal.aborted) {
-              talkingHeadRef.current?.notifyStreamEnd();
+              notifyAvatarStreamEnd();
             }
             if (directRes.webSearchNotice) {
               setWebSearchNotice(directRes.webSearchNotice);
@@ -2022,7 +2056,7 @@ export function useCompanionLive({
           }
 
           if (audioChunks > 0 && !chatAbort.signal.aborted) {
-            talkingHeadRef.current?.notifyStreamEnd();
+            notifyAvatarStreamEnd();
           }
 
           const { cleanText: reply, mood } = parseAndStripEmotionTags(rawReply);
@@ -2198,6 +2232,7 @@ export function useCompanionLive({
       appendTranscript,
       captureScreenFrameAsync,
       companionName,
+      notifyAvatarStreamEnd,
       sendVideoFrameIfConnected,
       streamPcmChunkToAvatar,
       talkingHeadRef,
@@ -2235,7 +2270,7 @@ export function useCompanionLive({
             },
           });
           if (directChunks > 0 && !abort.signal.aborted) {
-            talkingHeadRef.current?.notifyStreamEnd();
+            notifyAvatarStreamEnd();
           }
           return;
         }
@@ -2290,7 +2325,7 @@ export function useCompanionLive({
         }
 
         if (chunks > 0 && !abort.signal.aborted) {
-          talkingHeadRef.current?.notifyStreamEnd();
+          notifyAvatarStreamEnd();
         }
       } catch (err) {
         const isAborted =
@@ -2307,7 +2342,12 @@ export function useCompanionLive({
         }
       }
     },
-    [companionName, streamPcmChunkToAvatar, talkingHeadRef]
+    [
+      companionName,
+      notifyAvatarStreamEnd,
+      streamPcmChunkToAvatar,
+      talkingHeadRef,
+    ]
   );
 
   const toggleSpeakTextReplies = useCallback(() => {
@@ -2446,7 +2486,7 @@ export function useCompanionLive({
           }
         }
         if (chunks > 0 && !abort.signal.aborted) {
-          talkingHeadRef.current?.notifyStreamEnd();
+          notifyAvatarStreamEnd();
         }
       } catch (err) {
         if (!(err instanceof DOMException && err.name === "AbortError")) {
@@ -2460,9 +2500,9 @@ export function useCompanionLive({
     },
     [
       appendTranscript,
+      notifyAvatarStreamEnd,
       sendVideoFrameIfConnected,
       streamPcmChunkToAvatar,
-      talkingHeadRef,
     ]
   );
 
@@ -2571,7 +2611,7 @@ export function useCompanionLive({
               },
             });
             if (audioChunks > 0 && !abort.signal.aborted) {
-              talkingHeadRef.current?.notifyStreamEnd();
+              notifyAvatarStreamEnd();
             }
             rawReply = directRes.text || rawReply;
           } else {
@@ -2660,7 +2700,7 @@ export function useCompanionLive({
               }
             }
             if (audioChunks > 0 && !abort.signal.aborted) {
-              talkingHeadRef.current?.notifyStreamEnd();
+              notifyAvatarStreamEnd();
             }
           }
         } else {
@@ -2710,9 +2750,9 @@ export function useCompanionLive({
     [
       appendTranscript,
       applyExpressiveReaction,
+      notifyAvatarStreamEnd,
       sendVideoFrameIfConnected,
       streamPcmChunkToAvatar,
-      talkingHeadRef,
     ]
   );
 

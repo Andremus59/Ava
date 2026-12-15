@@ -244,7 +244,4 @@ declare module "@met4citizen/talkinghead/modules/lipsync-en.mjs" {
   }
 }
 
-declare module "@met4citizen/talkinghead/modules/playback-worklet.js?url" {
-  const url: string;
-  export default url;
-}
+
