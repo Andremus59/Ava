@@ -30,19 +30,26 @@ class SmoothPlaybackWorklet extends AudioWorkletProcessor {
     this._ring = new Float32Array(this._ringCapacity);
 
     // Jitter & safety parameters scaled to actual AudioContext sampleRate
-    this._basePrebufferSamples = Math.max(256, Math.round(this._sampleRate * 0.15)); // 150ms
-    this._baseRebufferSamples = Math.max(256, Math.round(this._sampleRate * 0.10)); // 100ms
-    this._maxRebufferSamples = Math.max(512, Math.round(this._sampleRate * 0.26)); // 260ms
-    this._rebufferStepSamples = Math.max(128, Math.round(this._sampleRate * 0.05)); // +50ms per underrun
+    this._basePrebufferSamples = Math.max(256, Math.round(this._sampleRate * 0.22)); // 220ms
+    this._firstPrebufferSamples = Math.max(256, Math.round(this._sampleRate * 0.26)); // 260ms cold-start settle
+    this._baseRebufferSamples = Math.max(256, Math.round(this._sampleRate * 0.18)); // 180ms
+    this._maxRebufferSamples = Math.max(512, Math.round(this._sampleRate * 0.38)); // 380ms
+    this._rebufferStepSamples = Math.max(128, Math.round(this._sampleRate * 0.06)); // +60ms per underrun
     this._maxPrebufferWaitBlocks = Math.max(
       8,
-      Math.ceil((this._sampleRate * 0.24) / 128) // 240ms max wait before forcing play
+      Math.ceil((this._sampleRate * 0.34) / 128) // 340ms max wait before forcing play
+    );
+    this._maxFirstPrebufferWaitBlocks = Math.max(
+      10,
+      Math.ceil((this._sampleRate * 0.38) / 128) // 380ms cold-start max wait
     );
     this._silenceThresholdBlocks = Math.max(
       16,
       Math.ceil((this._sampleRate * 2.5) / 128) // 2.5s safety net
     );
-    this._rampSamples = Math.max(16, Math.round(this._sampleRate * 0.003)); // 3ms de-click ramp
+    this._rampSamples = Math.max(8, Math.round(this._sampleRate * 0.0015)); // 1.5ms mid-stream de-click
+    this._firstRampSamples = Math.max(16, Math.round(this._sampleRate * 0.004)); // 4ms cold-start ramp
+    this._isFirstUtterance = true;
 
     // Metrics configuration via TalkingHead options
     const metricsCfg = options?.processorOptions?.metrics || {};
@@ -77,12 +84,15 @@ class SmoothPlaybackWorklet extends AudioWorkletProcessor {
     this._hasSentStarted = false;
     this._hasSentEnded = false;
 
-    this._prebufferTargetSamples = this._basePrebufferSamples;
+    this._prebufferTargetSamples = this._isFirstUtterance
+      ? this._firstPrebufferSamples
+      : this._basePrebufferSamples;
     this._rebufferTargetSamples = this._baseRebufferSamples;
     this._prebufferWaitBlocks = 0;
     this._silenceFramesCount = 0;
 
     this._fadeInRemaining = 0;
+    this._activeRampTotal = this._rampSamples;
     this._lastOutputSample = 0;
     this._maxQueueSamples = 0;
   }
@@ -160,7 +170,12 @@ class SmoothPlaybackWorklet extends AudioWorkletProcessor {
     this._state = SmoothPlaybackWorklet.FSM.PLAYING;
     this._prebufferWaitBlocks = 0;
     this._silenceFramesCount = 0;
-    this._fadeInRemaining = this._rampSamples;
+    const ramp = this._isFirstUtterance
+      ? this._firstRampSamples
+      : this._rampSamples;
+    this._activeRampTotal = ramp;
+    this._fadeInRemaining = ramp;
+    this._isFirstUtterance = false;
     if (!this._hasSentStarted) {
       this._hasSentStarted = true;
       this.port.postMessage({ type: "playback-started" });
@@ -251,7 +266,9 @@ class SmoothPlaybackWorklet extends AudioWorkletProcessor {
 
       if (this._state === SmoothPlaybackWorklet.FSM.IDLE) {
         this._state = SmoothPlaybackWorklet.FSM.PREBUFFERING;
-        this._prebufferTargetSamples = this._basePrebufferSamples;
+        this._prebufferTargetSamples = this._isFirstUtterance
+          ? this._firstPrebufferSamples
+          : this._basePrebufferSamples;
         this._prebufferWaitBlocks = 0;
         this._hasSentStarted = false;
         this._hasSentEnded = false;
@@ -285,10 +302,14 @@ class SmoothPlaybackWorklet extends AudioWorkletProcessor {
       this._prebufferWaitBlocks++;
       const totalQueued = this._totalQueuedSamples();
 
+      const waitCap = this._isFirstUtterance
+        ? this._maxFirstPrebufferWaitBlocks
+        : this._maxPrebufferWaitBlocks;
+
       if (
         totalQueued >= this._prebufferTargetSamples ||
         (this._noMoreDataReceived && totalQueued > 0) ||
-        (this._prebufferWaitBlocks >= this._maxPrebufferWaitBlocks &&
+        (this._prebufferWaitBlocks >= waitCap &&
           totalQueued > 0)
       ) {
         this._beginPlaying();
@@ -324,7 +345,7 @@ class SmoothPlaybackWorklet extends AudioWorkletProcessor {
     let copied = 0;
     const cap = this._ringCapacity;
     const ring = this._ring;
-    const rampTotal = this._rampSamples;
+    const rampTotal = this._activeRampTotal || this._rampSamples;
 
     while (copied < blockSize) {
       if (this._ringCount === 0) {

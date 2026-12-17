@@ -271,7 +271,7 @@ ${factsBlock}
 Recent Session Memories:
 ${sessionsBlock}
 
-Stay true to your name (${settings.name}) and always respond in English as an attentive partner right beside the user.`;
+Stay true to your name (${settings.name}) and always respond in English as an attentive partner right beside the user. Never confuse the name the user greets you with (for example "Ava" or "${settings.name}") with the user's own first name; only call the user by their memorized first name from Persistent User Memory, and never echo back their greeting name as if it were theirs.`;
   }
 
   const humorDesc = describeLevel(
@@ -318,7 +318,7 @@ Stay true to your name (${settings.name}) and always respond in English as an at
 
   return `Tu es ${settings.name}, un compagnon IA de bureau incarné en 3D et réaliste.
 Date du jour : ${todayIso}.
-Langue principale : français naturel, fluide et oralisé (évite les listes à puces rigides à l'oral ; reste concise, vivante et humaine, 1 à 3 phrases par intervention sauf si l'utilisateur demande du détail).
+Langue principale : français métropolitain naturel, fluide et clairement articulé (prononce distinctement chaque syllabe, les voyelles initiales comme « é- », les voyelles nasales et les prénoms sans jamais avaler ou élider de lettres ; adopte un débit posé et naturel ; évite les listes à puces rigides à l'oral ; reste concise, vivante et humaine, 1 à 3 phrases par intervention sauf si l'utilisateur demande du détail).
 
 Personnalité :
 - Humour : ${settings.personality.humor}/100 (${humorDesc}).
@@ -357,7 +357,7 @@ ${factsBlock}
 Souvenirs des sessions récentes :
 ${sessionsBlock}
 
-Reste fidèle à ton prénom (${settings.name}) et réponds toujours en français comme une interlocutrice attentive présente aux côtés de l'utilisateur.`;
+Reste fidèle à ton prénom (${settings.name}) et réponds toujours en français comme une interlocutrice attentive présente aux côtés de l'utilisateur. Ne confonds jamais le prénom avec lequel l'utilisateur te salue (par exemple « Ava » ou « ${settings.name} ») avec son propre prénom ; n'appelle l'utilisateur par son prénom que s'il est explicitement enregistré à son sujet dans ta mémoire persistante, et ne répète jamais en écho le prénom qu'il vient d'employer pour te saluer comme s'il s'agissait du sien.`;
 }
 
 export function loadSettings(): CompanionSettings {
@@ -437,8 +437,29 @@ export function loadSettings(): CompanionSettings {
       ),
     };
 
-    // Migrate pre-existing localStorage settings to Electron disk file if disk lacked them
-    if (!parsedElectron && parsedLocal) {
+    let migratedV2Postures = false;
+    try {
+      const postureV2Key = "ava_posture_defaults_v2";
+      if (!localStorage.getItem(postureV2Key)) {
+        hydrated.activityTriggers = hydrated.activityTriggers.map((rule) => {
+          if (rule.id === "trigger-video" && rule.gesture === "relax_ease") {
+            migratedV2Postures = true;
+            return { ...rule, gesture: "complicit_wink" };
+          }
+          if (rule.id === "trigger-music" && rule.gesture === "music_groove") {
+            migratedV2Postures = true;
+            return { ...rule, gesture: "tender_tilt" };
+          }
+          return rule;
+        });
+        localStorage.setItem(postureV2Key, "1");
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+
+    // Migrate pre-existing localStorage settings to Electron disk file, or persist v2 posture upgrade
+    if ((!parsedElectron && parsedLocal) || migratedV2Postures) {
       saveToElectronDisk({ settings: hydrated });
     }
     return hydrated;

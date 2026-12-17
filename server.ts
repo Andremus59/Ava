@@ -248,6 +248,9 @@ function getServerAccentNote(
   if (voiceName.startsWith("en-us-") || language === "en") {
     return "\n\n[Voice & Accent: Speak strictly in native American English. Never use a French accent.]";
   }
+  if (voiceName.startsWith("fr-") || language === "fr") {
+    return "\n\n[Diction & Articulation : Parle un français métropolitain clair, posé et bien articulé. Prononce distinctement chaque syllabe, les voyelles initiales (ex. « é- »), les voyelles nasales (« an/en/on/in ») et les prénoms (ex. « André ») sans jamais élider, avaler ni écraser de lettres.]";
+  }
   return "";
 }
 
@@ -515,11 +518,19 @@ async function startServer() {
         >;
       }> = [];
 
-      for (const turn of history.slice(-16)) {
-        if (!turn.text?.trim()) continue;
+      const trimmedMsg = message.trim();
+      const filteredHistory = history.slice(-16).filter((t) => t.text?.trim());
+      while (
+        filteredHistory.length > 0 &&
+        filteredHistory[filteredHistory.length - 1].role !== "model" &&
+        filteredHistory[filteredHistory.length - 1].text.trim() === trimmedMsg
+      ) {
+        filteredHistory.pop();
+      }
+      for (const turn of filteredHistory) {
         contents.push({
           role: turn.role === "model" ? "model" : "user",
-          parts: [{ text: turn.text }],
+          parts: [{ text: turn.text.trim() }],
         });
       }
 
@@ -808,7 +819,7 @@ ${existingFacts.length > 0 ? existingFacts.map((f) => `- ${f}`).join("\n") : "(n
 Recent exchange:
 ${formattedDialogue}
 
-Extract only NEW durable and useful facts about the user (preferences, ongoing projects, name, habits, work or personal context) that are not already in known facts, plus a concise 1-sentence session summary in English.`
+Extract only NEW durable and useful facts about the user (preferences, ongoing projects, name, habits, work or personal context) that are not already in known facts, plus a concise 1-sentence session summary in English. Only record the user's name (e.g. "The user's name is X.") if the user explicitly introduces themselves; never confuse a greeting or name addressed to the assistant/app (e.g. "Hello Ava") with the user's own name.`
         : `Analyse cet échange entre l'utilisateur et ${companionName}.
 Faits déjà connus :
 ${existingFacts.length > 0 ? existingFacts.map((f) => `- ${f}`).join("\n") : "(aucun)"}
@@ -816,40 +827,65 @@ ${existingFacts.length > 0 ? existingFacts.map((f) => `- ${f}`).join("\n") : "(a
 Échange récent :
 ${formattedDialogue}
 
-Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (préférences, projets en cours, prénom, habitudes, contexte professionnel ou personnel) qui ne sont pas déjà dans les faits connus, ainsi qu'un bref résumé de session en une phrase (en français).`;
+Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (préférences, projets en cours, prénom, habitudes, contexte professionnel ou personnel) qui ne sont pas déjà dans les faits connus, ainsi qu'un bref résumé de session en une phrase (en français). N'enregistre le prénom de l'utilisateur (ex. « L'utilisateur s'appelle X. ») que s'il se présente clairement lui-même ; ne confonds jamais un prénom utilisé pour te saluer (ex. « Bonsoir Ava ») avec le prénom de l'utilisateur.`;
 
-      const response = await withRetry(
-        () =>
-          ai.models.generateContent({
-            model: "gemini-4-hydrogen",
-            contents: prompt,
-            config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: "application/json",
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  newFacts: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: isEn
-                      ? "List of new important, durable facts about the user."
-                      : "Liste de nouveaux faits importants et durables sur l'utilisateur.",
-                  },
-                  sessionSummary: {
-                    type: Type.STRING,
-                    description: isEn
-                      ? "Concise 1 to 2 sentence summary of what was discussed in this session."
-                      : "Résumé concis en 1 à 2 phrases de ce qui a été abordé durant la session.",
-                  },
-                },
-                required: ["newFacts", "sessionSummary"],
-              },
+      const extractionConfig = {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            newFacts: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+              description: isEn
+                ? "List of new important, durable facts about the user."
+                : "Liste de nouveaux faits importants et durables sur l'utilisateur.",
             },
-          }),
-        2,
-        450
-      );
+            sessionSummary: {
+              type: Type.STRING,
+              description: isEn
+                ? "Concise 1 to 2 sentence summary of what was discussed in this session."
+                : "Résumé concis en 1 à 2 phrases de ce qui a été abordé durant la session.",
+            },
+          },
+          required: ["newFacts", "sessionSummary"],
+        },
+      };
+
+      let response;
+      try {
+        response = await withRetry(
+          () =>
+            ai.models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: prompt,
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                ...extractionConfig,
+              },
+            }),
+          1,
+          350
+        );
+      } catch (primaryErr) {
+        console.warn(
+          "[Ava Mémoire] Échec gemini-4-hydrogen, repli sur gemini-3.1-flash-lite :",
+          extractErrorText(primaryErr)
+        );
+        response = await withRetry(
+          () =>
+            ai.models.generateContent({
+              model: "gemini-3.1-flash-lite",
+              contents: prompt,
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+                ...extractionConfig,
+              },
+            }),
+          2,
+          450
+        );
+      }
 
       const parsed = JSON.parse((response.text ?? "{}").trim()) as {
         newFacts?: string[];
@@ -1206,12 +1242,23 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
                 }
               }
 
+              const trimmedMsg = message.trim();
+              const filteredHistory = history
+                .slice(-12)
+                .filter((t) => t.text?.trim());
+              while (
+                filteredHistory.length > 0 &&
+                filteredHistory[filteredHistory.length - 1].role !== "model" &&
+                filteredHistory[filteredHistory.length - 1].text.trim() ===
+                  trimmedMsg
+              ) {
+                filteredHistory.pop();
+              }
               const turns: Array<{
                 role: "user" | "model";
                 parts: Array<{ text: string }>;
               }> = [];
-              for (const turn of history.slice(-12)) {
-                if (!turn.text?.trim()) continue;
+              for (const turn of filteredHistory) {
                 turns.push({
                   role: turn.role === "model" ? "model" : "user",
                   parts: [{ text: turn.text.trim() }],
@@ -1219,7 +1266,7 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
               }
               turns.push({
                 role: "user",
-                parts: [{ text: message.trim() }],
+                parts: [{ text: trimmedMsg }],
               });
 
               session.sendClientContent({
@@ -1327,7 +1374,7 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
       if (previewLang === "fr") {
         samplePrompt = `Dis naturellement et chaleureusement en une courte phrase : « Coucou, je suis ${companionName}, ravie de discuter avec toi ! »`;
         previewSystem =
-          "Prononce la phrase demandée naturellement en français parisien, avec une intonation vivante, chaleureuse et humaine.";
+          "Prononce la phrase demandée en français métropolitain naturel, posé, chaleureux et clairement articulé, en prononçant distinctement chaque syllabe et chaque voyelle sans jamais avaler de lettres.";
       } else if (chosenVoice.startsWith("en-gb-")) {
         samplePrompt = `Say naturally in one short sentence: "Hi there, I'm ${companionName}! Lovely to chat with you today."`;
         previewSystem =
@@ -1506,12 +1553,12 @@ ${recentList || "- (none)"}${avoidLineEn}
 Analyze this new screen/window state and choose both the companion's visible facial expression (mood) and whether to speak up spontaneously right now.
 Always pick the best matching "category" and "mood" from:
 - "music_listening" -> mood "joyful" (Spotify, Deezer, Apple Music, music player): visible joy, usually shouldSpeak=false so you don't talk over the music unless freshly launched.
-- "messaging_opened" -> mood "curious" (email, Slack, Discord, WhatsApp, Teams, messaging): visible curiosity, usually shouldSpeak=false unless a clear greeting/comment makes sense.
-- "video_watching" -> mood "relaxed" (YouTube video, Netflix, Twitch, VLC, video playback): relaxed calm expression, shouldSpeak=false so you don't interrupt playback.
-- "social_post" / "web_published" -> mood "enthusiastic" (posting, uploading, or publishing on social media, YouTube Studio, LinkedIn, Instagram, TikTok, X): set shouldSpeak=true and congratulate warmly!
+- "messaging_opened" -> mood "curious" (email, Slack, Discord, WhatsApp, Teams, messaging): ONLY when the user has just switched to or opened messaging compared to previousScreenSummary; if previousScreenSummary already showed messaging/email and the user is simply reading or writing messages, choose "none" with shouldSpeak=false.
+- "video_watching" -> mood "relaxed" (YouTube video, Netflix, Twitch, VLC, video playback): relaxed calm expression, shouldSpeak=false so you don't interrupt playback. Exception: if an intense action scene is visible (chase, fight, explosion, stunt, battle, suspense climax), use mood "enthusiastic" (or "surprised") and include "action scene" in "screenSummary" (still shouldSpeak=false).
+- "social_post" / "web_published" -> mood "enthusiastic" (posting, uploading, or visiting social media, YouTube Studio, LinkedIn, Instagram, TikTok, X): ONLY on initial opening/switching to that page or genuinely publishing; if previousScreenSummary already showed that social network/page and the user is just browsing/scrolling/reading, choose "none" with shouldSpeak=false.
 - "app_opened" -> mood "curious" or "smile" (just launched a distinct new creative tool, IDE, or software): set shouldSpeak=true for major new launches.
 - "milestone" -> mood "smile" or "enthusiastic" (build complete, clear milestone): set shouldSpeak=true.
-- "none" -> mood "neutral" (routine scrolling, reading, unchanged screen): shouldSpeak=false, message="".
+- "none" -> mood "neutral" (routine scrolling, reading, unchanged screen or staying in the same app/page): shouldSpeak=false, message="".
 
 Style rule (when shouldSpeak=true): Use rich, varied, idiomatic English. Never reuse stock openers like "Oh, you just opened..." or "Good luck!" or "Awesome!". Vary sentence structure (a playful detail, crisp question, or vivid observation).
 Keep "message" to 1 or 2 natural, warm spoken sentences in English (no bullet points, no markdown, no prefixes, no mood tags). Always fill "screenSummary" with a short 4-10 word description of the current main window/activity.`
@@ -1523,12 +1570,12 @@ ${recentList || "- (aucune)"}${avoidLineFr}
 Analyse cette nouvelle capture/fenêtre et choisis à la fois l'expression faciale visible ("mood") la plus réaliste et s'il faut prendre la parole maintenant ("shouldSpeak").
 Choisis toujours la meilleure paire "category" et "mood" :
 - "music_listening" -> mood "joyful" (Spotify, Deezer, Apple Music, lecteur audio) : joie visible, mets de préférence shouldSpeak=false pour ne pas couper la musique.
-- "messaging_opened" -> mood "curious" (boîte mail, Outlook, Gmail, Discord, WhatsApp, Teams, Slack) : curiosité visible, shouldSpeak=false sauf si une remarque brève est vraiment bienvenue.
-- "video_watching" -> mood "relaxed" (YouTube en lecture, Netflix, Twitch, VLC, vidéo) : air détendu, shouldSpeak=false pour ne pas déranger le visionnage.
-- "social_post" / "web_published" -> mood "enthusiastic" (publication, upload ou post sur réseaux sociaux, YouTube Studio, Instagram, TikTok, LinkedIn, X) : mets shouldSpeak=true et réagis avec enthousiasme !
+- "messaging_opened" -> mood "curious" (boîte mail, Outlook, Gmail, Discord, WhatsApp, Teams, Slack) : UNIQUEMENT à l'ouverture ou au changement vers la messagerie par rapport au résumé précédent ; si le résumé précédent montrait déjà la messagerie et que l'utilisateur lit ou écrit simplement ses messages, choisis "none" avec shouldSpeak=false.
+- "video_watching" -> mood "relaxed" (YouTube en lecture, Netflix, Twitch, VLC, vidéo) : air détendu, shouldSpeak=false pour ne pas déranger le visionnage. Exception : si une scène d'action intense est visible dans un film ou une vidéo (poursuite, combat, explosion, cascade, bataille), mets mood "enthusiastic" (ou "surprised") et précise « scène d'action » dans "screenSummary" (toujours shouldSpeak=false).
+- "social_post" / "web_published" -> mood "enthusiastic" (publication, upload ou consultation de réseaux sociaux, YouTube Studio, Instagram, TikTok, LinkedIn, X) : UNIQUEMENT lors de la première ouverture/consultation de la page ou d'une nouvelle publication ; si le résumé précédent montrait déjà ce réseau social (simple défilement/lecture), choisis "none" avec shouldSpeak=false.
 - "app_opened" -> mood "curious" ou "smile" (ouverture d'un nouveau logiciel, éditeur ou outil créatif par rapport au résumé précédent) : shouldSpeak=true si c'est un vrai changement marquant.
 - "milestone" -> mood "smile" ou "enthusiastic" (étape réussie, déploiement, compilation terminée) : shouldSpeak=true.
-- "none" -> mood "neutral" (navigation ordinaire, défilement ou écran inchangé) : shouldSpeak=false, message="".
+- "none" -> mood "neutral" (navigation ordinaire, défilement, lecture ou maintien dans la même page/application) : shouldSpeak=false, message="".
 
 Consigne de style (si shouldSpeak=true) : Emploie un français riche, naturel et varié. Évite les tournures répétitives (« Oh, tu viens d'ouvrir... », « Bon courage ! », « Bravo pour... », « C'est super »). Change d'angle (question complice, détail visuel précis, clin d'œil léger, vocabulaire expressif).
 Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en français (sans puces, sans markdown, sans balise [humeur:...]). Remplis toujours "screenSummary" avec une description courte (4 à 10 mots) de l'activité/application principale visible.`;
@@ -2157,6 +2204,7 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
                   const toolCalls = message.toolCall?.functionCalls;
                   if (toolCalls && toolCalls.length > 0) {
                     awaitingToolResponse = true;
+                    sendToClient({ type: "toolActivity" });
                     void (async () => {
                       const responses = await Promise.all(
                         toolCalls.map(async (call) => {
@@ -2381,7 +2429,10 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
                           if (pendingUserText && liveSession && !isClosing) {
                             const replay = pendingUserText;
                             pendingUserText = null;
-                            liveSession.sendRealtimeInput({ text: replay });
+                            liveSession.sendClientContent({
+                              turns: [{ role: "user", parts: [{ text: replay }] }],
+                              turnComplete: true,
+                            });
                           }
                         })
                         .catch((err) => {
@@ -2542,7 +2593,9 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
             lastVideoSentAt = now;
           }
         } else if (msg.type === "text" && msg.text) {
-          pendingUserText = msg.text;
+          const cleanText = msg.text.trim();
+          if (!cleanText) return;
+          pendingUserText = cleanText;
           if (lastVideoSentAt > 0) {
             const elapsed = Date.now() - lastVideoSentAt;
             if (elapsed < 180) {
@@ -2550,8 +2603,9 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
               if (!liveSession || isClosing) return;
             }
           }
-          liveSession.sendRealtimeInput({
-            text: msg.text,
+          liveSession.sendClientContent({
+            turns: [{ role: "user", parts: [{ text: cleanText }] }],
+            turnComplete: true,
           });
         } else if (msg.type === "close") {
           closeSession();

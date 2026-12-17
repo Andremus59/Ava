@@ -108,23 +108,117 @@ function getUnextractedTurns(transcripts, lastExtractedMessageId) {
   return transcripts.slice(idx + 1);
 }
 
-function extractFactsHeuristically(turns, language) {
+const HEURISTIC_INVALID_NAMES = new Set([
+  "utilisateur",
+  "utilisatrice",
+  "user",
+  "moi",
+  "inconnu",
+  "inconnue",
+  "unknown",
+  "none",
+  "aucun",
+  "aucune",
+  "pas",
+  "bon",
+  "bien",
+  "oui",
+  "non",
+  "comment",
+  "bonjour",
+  "bonsoir",
+  "salut",
+  "coucou",
+  "hello",
+  "hi",
+  "hey",
+  "enchante",
+  "enchantee",
+  "merci",
+  "thanks",
+  "ava",
+  "clara",
+]);
+
+function foldNameToken(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function cleanExtractedName(rawSegment, companionName) {
+  const clause = String(rawSegment || "")
+    .replace(/^[\s:,"'«»(“”]+/, "")
+    .split(/[,.;!?\n()[\]«»"]|\s+(?:et|and|mais|but|qui|who|alias)\b/i)[0]
+    ?.trim();
+  if (!clause) return null;
+  const firstToken = clause
+    .split(/\s+/)[0]
+    ?.replace(/^[^A-Za-zÀ-ÖØ-öø-ÿ]+|[^A-Za-zÀ-ÖØ-öø-ÿ'-]+$/g, "")
+    .trim();
+  if (!firstToken || firstToken.length < 2 || firstToken.length > 28) {
+    return null;
+  }
+  const folded = foldNameToken(firstToken);
+  if (!folded || HEURISTIC_INVALID_NAMES.has(folded)) return null;
+  if (companionName && foldNameToken(companionName) === folded) return null;
+  if (
+    firstToken === firstToken.toLowerCase() ||
+    firstToken === firstToken.toUpperCase()
+  ) {
+    return firstToken
+      .split("-")
+      .map((p) =>
+        p ? p.charAt(0).toLocaleUpperCase() + p.slice(1).toLocaleLowerCase() : p
+      )
+      .join("-");
+  }
+  return firstToken;
+}
+
+function extractFactsHeuristically(turns, language, companionName) {
   const isEn = language === "en";
   const found = [];
   const userTurns = turns.filter((t) => t.role === "user");
 
   const patterns = isEn
     ? [
-        { re: /\bmy name is\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,30})/i, fmt: (m) => `The user's name is ${m[1].trim()}.` },
-        { re: /\bi(?:'m| am)\s+called\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,30})/i, fmt: (m) => `The user's name is ${m[1].trim()}.` },
+        {
+          re: /\bmy\s+(?:first\s+)?name\s+is\s+([^\n.!?]+)/i,
+          fmt: (m) => {
+            const name = cleanExtractedName(m[1], companionName);
+            return name ? `The user's name is ${name}.` : null;
+          },
+        },
+        {
+          re: /\bi(?:'m| am)\s+called\s+([^\n.!?]+)/i,
+          fmt: (m) => {
+            const name = cleanExtractedName(m[1], companionName);
+            return name ? `The user's name is ${name}.` : null;
+          },
+        },
         { re: /\bi live in\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,40})/i, fmt: (m) => `The user lives in ${m[1].trim()}.` },
         { re: /\bi work (?:as|in|at|on)\s+([^.!?\n]{3,70})/i, fmt: (m) => `User work/project: ${m[1].trim()}.` },
         { re: /\bi(?:'m| am) working on\s+([^.!?\n]{3,70})/i, fmt: (m) => `Ongoing project: ${m[1].trim()}.` },
         { re: /\bi (?:love|really like|prefer|enjoy)\s+([^.!?\n]{3,65})/i, fmt: (m) => `User preference: enjoys ${m[1].trim()}.` },
       ]
     : [
-        { re: /\bje m['’]appelle\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,30})/i, fmt: (m) => `L'utilisateur s'appelle ${m[1].trim()}.` },
-        { re: /\bmon pr[ée]nom est\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,30})/i, fmt: (m) => `L'utilisateur s'appelle ${m[1].trim()}.` },
+        {
+          re: /\bje m['’]appelle\s+([^\n.!?]+)/i,
+          fmt: (m) => {
+            const name = cleanExtractedName(m[1], companionName);
+            return name ? `L'utilisateur s'appelle ${name}.` : null;
+          },
+        },
+        {
+          re: /\bmon pr[ée]nom\s+(?:est|c['’]est)\s+([^\n.!?]+)/i,
+          fmt: (m) => {
+            const name = cleanExtractedName(m[1], companionName);
+            return name ? `L'utilisateur s'appelle ${name}.` : null;
+          },
+        },
         { re: /\bj['’]habite\s+(?:[àa]|en|au|aux)\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,40})/i, fmt: (m) => `L'utilisateur habite à ${m[1].trim()}.` },
         { re: /\bje vis\s+(?:[àa]|en|au|aux)\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,40})/i, fmt: (m) => `L'utilisateur vit à ${m[1].trim()}.` },
         { re: /\bje travaille\s+(?:comme|en|dans|sur|chez)\s+([^.!?\n]{3,70})/i, fmt: (m) => `Activité/projet : travaille ${m[0].replace(/^je travaille\s+/i, "").trim()}.` },
@@ -137,7 +231,9 @@ function extractFactsHeuristically(turns, language) {
     for (const { re, fmt } of patterns) {
       const m = turn.text.match(re);
       if (m && m[1]) {
-        const sentence = fmt(m).replace(/\s+/g, " ").trim();
+        const built = fmt(m);
+        if (!built) continue;
+        const sentence = built.replace(/\s+/g, " ").trim();
         if (sentence.length >= 8) found.push(sentence);
       }
     }
@@ -275,7 +371,7 @@ function compileSessionExchangesLocally({
     };
   }
 
-  const localFacts = extractFactsHeuristically(unextracted, language);
+  const localFacts = extractFactsHeuristically(unextracted, language, companionName);
   let localSummary = buildLocalSessionSummary(
     unextracted,
     companionName,
@@ -367,8 +463,8 @@ async function compileSessionExchangesWithGemini({
 
       const knownList = baseMemory.facts.map((f) => `- ${f.text}`).join("\n");
       const prompt = isEn
-        ? `Compile this desktop companion session into long-term memory.\nKnown facts:\n${knownList || "(none)"}\n\nSession exchange:\n${dialogue}\n\nReturn JSON with keys "newFacts" (array of concise NEW durable facts about the user, empty array if none) and "sessionSummary" (1 concise sentence summarizing what was discussed).`
-        : `Compile cette session du compagnon IA en mémoire à long terme.\nFaits déjà connus :\n${knownList || "(aucun)"}\n\nÉchanges de la session :\n${dialogue}\n\nRetourne du JSON avec les clés "newFacts" (liste des NOUVEAUX faits durables sur l'utilisateur, [] s'il n'y en a aucun) et "sessionSummary" (1 phrase concise résumant les échanges).`;
+        ? `Compile this desktop companion session into long-term memory.\nKnown facts:\n${knownList || "(none)"}\n\nSession exchange:\n${dialogue}\n\nReturn JSON with keys "newFacts" (array of concise NEW durable facts about the user, empty array if none) and "sessionSummary" (1 concise sentence summarizing what was discussed). IMPORTANT: Never record a name used to greet the assistant (e.g., "Hi Ava") as the user's own first name.`
+        : `Compile cette session du compagnon IA en mémoire à long terme.\nFaits déjà connus :\n${knownList || "(aucun)"}\n\nÉchanges de la session :\n${dialogue}\n\nRetourne du JSON avec les clés "newFacts" (liste des NOUVEAUX faits durables sur l'utilisateur, [] s'il n'y en a aucun) et "sessionSummary" (1 phrase concise résumant les échanges). IMPORTANT : ne confonds jamais le prénom avec lequel l'utilisateur salue l'assistant (ex. « Bonsoir Ava ») avec le propre prénom de l'utilisateur.`;
 
       const tryModelCompile = async (modelName, thinkingLevel) => {
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`;

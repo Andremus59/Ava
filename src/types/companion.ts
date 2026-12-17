@@ -20,6 +20,11 @@ export type AvatarReactionGesture =
   | "curious_tilt"
   | "relax_ease"
   | "enthusiastic_cheer"
+  | "complicit_wink"
+  | "action_wide_eyes"
+  | "tender_tilt"
+  | "sulky_pout"
+  | "blow_kiss"
   | "nod"
   | "thumbup"
   | "handup";

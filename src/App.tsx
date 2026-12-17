@@ -255,6 +255,7 @@ export default function App() {
     webSearchEnabled: settings.webSearchEnabled,
     proactiveModeEnabled: settings.proactiveModeEnabled,
     activityTriggers: settings.activityTriggers,
+    memoryFacts: memory.facts,
     talkingHeadRef,
     onInitialMemoryLoaded: handleInitialMemoryLoaded,
   });
@@ -870,10 +871,11 @@ export default function App() {
   const hideControlsTimerRef = useRef<number | null>(null);
   const lastIgnoreMouseRef = useRef<boolean | null>(null);
   const settingsOpenRef = useRef(settingsOpen);
+  const textInputOpenRef = useRef(textInputOpen);
 
   const syncElectronClickThrough = useCallback(() => {
-    // Settings drawer always takes click-capture priority when open
-    if (settingsOpenRef.current) {
+    // Settings drawer or open text input always takes click-capture priority
+    if (settingsOpenRef.current || textInputOpenRef.current) {
       if (lastIgnoreMouseRef.current !== false) {
         lastIgnoreMouseRef.current = false;
         window.electronAPI?.setIgnoreMouseEvents?.(false);
@@ -1114,7 +1116,7 @@ export default function App() {
     }
   }, [hasTopBarItems, leaveInteractiveRegion]);
 
-  // Prioritize click capture whenever SettingsDrawer opens or closes
+  // Prioritize click capture whenever SettingsDrawer or text input opens or closes
   useEffect(() => {
     settingsOpenRef.current = settingsOpen;
     if (!settingsOpen) {
@@ -1122,6 +1124,11 @@ export default function App() {
     }
     syncElectronClickThrough();
   }, [settingsOpen, syncElectronClickThrough]);
+
+  useEffect(() => {
+    textInputOpenRef.current = textInputOpen;
+    syncElectronClickThrough();
+  }, [textInputOpen, syncElectronClickThrough]);
 
   useEffect(() => {
     syncElectronClickThrough();

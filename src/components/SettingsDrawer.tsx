@@ -188,6 +188,11 @@ const REACTION_GESTURE_OPTIONS: Array<{
   en: string;
 }> = [
   { id: "none", fr: "Aucun geste", en: "No gesture" },
+  { id: "tender_tilt", fr: "Penchant tendre du visage", en: "Tender head tilt" },
+  { id: "complicit_wink", fr: "Clin d'œil complice", en: "Complicit wink" },
+  { id: "action_wide_eyes", fr: "Yeux écarquillés (action)", en: "Wide eyes (action)" },
+  { id: "sulky_pout", fr: "Moue boudeuse", en: "Sulky pout" },
+  { id: "blow_kiss", fr: "Baiser envoyé", en: "Blow a kiss" },
   { id: "music_groove", fr: "Balancement joyeux", en: "Happy groove" },
   { id: "curious_tilt", fr: "Tête penchée curieuse", en: "Curious tilt" },
   { id: "relax_ease", fr: "Respiration apaisée", en: "Calm ease" },

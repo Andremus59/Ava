@@ -82,8 +82,9 @@ export function computeRms(samples: Float32Array): number {
 export class PcmStreamNormalizer {
   private readonly sourceSampleRate: number;
   private pendingByte: number | null = null;
-  private prevSample: number | null = null;
-  private pos = 0;
+  private tail: number[] = [];
+  private hasStarted = false;
+  private pos = 1;
 
   constructor(sourceSampleRate = 24000) {
     this.sourceSampleRate = sourceSampleRate;
@@ -91,8 +92,9 @@ export class PcmStreamNormalizer {
 
   public reset(): void {
     this.pendingByte = null;
-    this.prevSample = null;
-    this.pos = 0;
+    this.tail = [];
+    this.hasStarted = false;
+    this.pos = 1;
   }
 
   public pushBase64(base64: string, targetSampleRate: number): ArrayBuffer {
@@ -100,17 +102,7 @@ export class PcmStreamNormalizer {
       base64ToUint8Array(base64),
       targetSampleRate
     );
-    if (int16.length === 0) return new ArrayBuffer(0);
-    if (
-      int16.byteOffset === 0 &&
-      int16.byteLength === int16.buffer.byteLength
-    ) {
-      return int16.buffer as ArrayBuffer;
-    }
-    return int16.buffer.slice(
-      int16.byteOffset,
-      int16.byteOffset + int16.byteLength
-    ) as ArrayBuffer;
+    return this.int16ToArrayBuffer(int16);
   }
 
   public pushBytes(
@@ -118,6 +110,39 @@ export class PcmStreamNormalizer {
     targetSampleRate: number
   ): Int16Array {
     return this.decodeAndResampleInt16(bytes, targetSampleRate);
+  }
+
+  public flush(targetSampleRate: number): ArrayBuffer {
+    if (this.tail.length === 0) return new ArrayBuffer(0);
+    const toRate = targetSampleRate > 0 ? targetSampleRate : this.sourceSampleRate;
+    if (this.sourceSampleRate === toRate) {
+      this.tail = [];
+      return new ArrayBuffer(0);
+    }
+    const lastSample = this.tail[this.tail.length - 1] ?? 0;
+    // Pad 2 trailing samples so remaining buffered samples are smoothly interpolated to the end
+    const padded = new Int16Array(this.tail.length + 2);
+    for (let i = 0; i < this.tail.length; i++) padded[i] = this.tail[i];
+    padded[this.tail.length] = lastSample;
+    padded[this.tail.length + 1] = lastSample;
+
+    const step = this.sourceSampleRate / toRate;
+    const out = new Int16Array(Math.ceil(4 / step) + 4);
+    let outIdx = 0;
+    let pos = this.pos;
+    const limit = padded.length - 2;
+    while (pos < limit) {
+      const idx = Math.floor(pos);
+      const t = pos - idx;
+      const p0 = padded[Math.max(0, idx - 1)];
+      const p1 = padded[idx];
+      const p2 = padded[Math.min(padded.length - 1, idx + 1)];
+      const p3 = padded[Math.min(padded.length - 1, idx + 2)];
+      out[outIdx++] = this.cubicSample(p0, p1, p2, p3, t);
+      pos += step;
+    }
+    this.reset();
+    return this.int16ToArrayBuffer(out.subarray(0, outIdx));
   }
 
   public pushBase64ToFloat32(
@@ -133,6 +158,39 @@ export class PcmStreamNormalizer {
       out[i] = int16[i] / 32768;
     }
     return out;
+  }
+
+  private int16ToArrayBuffer(int16: Int16Array): ArrayBuffer {
+    if (int16.length === 0) return new ArrayBuffer(0);
+    if (
+      int16.byteOffset === 0 &&
+      int16.byteLength === int16.buffer.byteLength
+    ) {
+      return int16.buffer as ArrayBuffer;
+    }
+    return int16.buffer.slice(
+      int16.byteOffset,
+      int16.byteOffset + int16.byteLength
+    ) as ArrayBuffer;
+  }
+
+  private cubicSample(
+    p0: number,
+    p1: number,
+    p2: number,
+    p3: number,
+    t: number
+  ): number {
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const val =
+      0.5 *
+      (2 * p1 +
+        (-p0 + p2) * t +
+        (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+        (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+    const rounded = Math.round(val);
+    return rounded < -32768 ? -32768 : rounded > 32767 ? 32767 : rounded;
   }
 
   private decodeAndResampleInt16(
@@ -172,45 +230,54 @@ export class PcmStreamNormalizer {
     const fromRate = this.sourceSampleRate;
     const toRate = targetSampleRate > 0 ? targetSampleRate : fromRate;
     if (fromRate === toRate) {
-      this.prevSample = null;
-      this.pos = 0;
+      this.tail = [];
+      this.hasStarted = false;
+      this.pos = 1;
       return input;
     }
 
+    const edgePad = !this.hasStarted ? 1 : 0;
+    const combinedLen = edgePad + this.tail.length + sampleCount;
+    const combined = new Int16Array(combinedLen);
+    let writeAt = 0;
+    if (edgePad === 1) {
+      combined[writeAt++] = this.tail.length > 0 ? this.tail[0] : input[0];
+      this.hasStarted = true;
+      this.pos = 1;
+    }
+    for (let i = 0; i < this.tail.length; i++) {
+      combined[writeAt++] = this.tail[i];
+    }
+    combined.set(input, writeAt);
+
+    if (combinedLen < 4) {
+      this.tail = Array.from(combined);
+      return new Int16Array(0);
+    }
+
     const step = fromRate / toRate;
-    const maxEstimated =
-      Math.ceil((sampleCount + 1) / step) + 2;
+    const maxEstimated = Math.ceil(combinedLen / step) + 4;
     const out = new Int16Array(maxEstimated);
     let outIdx = 0;
 
     let pos = this.pos;
-    const hasPrev = this.prevSample !== null;
-    const prev = this.prevSample ?? input[0];
-
-    if (!hasPrev) {
-      pos = 0;
-    }
-
-    // Virtual buffer v[-1] = prev, v[0..sampleCount-1] = input[0..sampleCount-1].
-    // We stop once pos >= sampleCount - 1 so v[idx + 1] always waits for the next chunk.
-    const limit = sampleCount - 1;
+    const limit = combinedLen - 2;
     while (pos < limit) {
       const idx = Math.floor(pos);
-      const frac = pos - idx;
-      const s0 = idx < 0 ? prev : input[idx];
-      const s1 = idx + 1 < 0 ? prev : input[idx + 1];
-      const interpolated = Math.round(s0 + (s1 - s0) * frac);
-      out[outIdx++] =
-        interpolated < -32768
-          ? -32768
-          : interpolated > 32767
-            ? 32767
-            : interpolated;
+      const t = pos - idx;
+      out[outIdx++] = this.cubicSample(
+        combined[idx - 1],
+        combined[idx],
+        combined[idx + 1],
+        combined[idx + 2],
+        t
+      );
       pos += step;
     }
 
-    this.prevSample = input[sampleCount - 1];
-    this.pos = pos - sampleCount;
+    const keepFrom = Math.max(0, Math.floor(pos) - 1);
+    this.tail = Array.from(combined.subarray(keepFrom));
+    this.pos = pos - keepFrom;
 
     return out.subarray(0, outIdx);
   }

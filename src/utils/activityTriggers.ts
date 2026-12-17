@@ -25,6 +25,11 @@ const ALLOWED_GESTURES = new Set<AvatarReactionGesture>([
   "curious_tilt",
   "relax_ease",
   "enthusiastic_cheer",
+  "complicit_wink",
+  "action_wide_eyes",
+  "tender_tilt",
+  "sulky_pout",
+  "blow_kiss",
   "nod",
   "thumbup",
   "handup",
@@ -50,7 +55,7 @@ export const DEFAULT_ACTIVITY_TRIGGERS_FR: ActivityTriggerRule[] = [
       "winamp",
     ],
     mood: "joyful",
-    gesture: "music_groove",
+    gesture: "tender_tilt",
     reactionMode: "visual",
     spokenPrompt:
       "Exprime brièvement ton plaisir de la voir lancer de la musique (1 phrase courte et chaleureuse).",
@@ -103,7 +108,7 @@ export const DEFAULT_ACTIVITY_TRIGGERS_FR: ActivityTriggerRule[] = [
     ],
     excludeKeywords: ["youtube studio", "youtube music"],
     mood: "relaxed",
-    gesture: "relax_ease",
+    gesture: "complicit_wink",
     reactionMode: "visual",
     spokenPrompt:
       "Réagis sur un ton posé et détendu en 1 phrase courte pour lui souhaiter un bon visionnage.",
@@ -157,7 +162,7 @@ export const DEFAULT_ACTIVITY_TRIGGERS_EN: ActivityTriggerRule[] = [
       "winamp",
     ],
     mood: "joyful",
-    gesture: "music_groove",
+    gesture: "tender_tilt",
     reactionMode: "visual",
     spokenPrompt:
       "Briefly share a warm, upbeat remark (1 short sentence) about putting some music on.",
@@ -208,7 +213,7 @@ export const DEFAULT_ACTIVITY_TRIGGERS_EN: ActivityTriggerRule[] = [
     ],
     excludeKeywords: ["youtube studio", "youtube music"],
     mood: "relaxed",
-    gesture: "relax_ease",
+    gesture: "complicit_wink",
     reactionMode: "visual",
     spokenPrompt:
       "Offer a calm, relaxed 1-sentence remark wishing them a good watch.",
@@ -351,6 +356,30 @@ function containsKeyword(haystack: string, rawKeyword: string): boolean {
   return haystack.includes(kw);
 }
 
+export function hasMatchingWindowForRule(
+  rule: ActivityTriggerRule,
+  windowNames: string[]
+): boolean {
+  if (!rule.enabled || rule.keywords.length === 0 || windowNames.length === 0) {
+    return false;
+  }
+
+  for (const rawName of windowNames) {
+    const normalizedText = normalizeSearchableText(rawName).trim();
+    if (!normalizedText) continue;
+    if (
+      rule.excludeKeywords?.some((ex) => containsKeyword(normalizedText, ex))
+    ) {
+      continue;
+    }
+    if (rule.keywords.some((kw) => containsKeyword(normalizedText, kw))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function matchActivityTriggerRule(
   rules: ActivityTriggerRule[],
   candidateTexts: string[],
@@ -393,11 +422,11 @@ export function getReactionForProactiveCategory(
 ): { mood: CompanionMood; gesture: AvatarReactionGesture } | null {
   switch (category) {
     case "music_listening":
-      return { mood: "joyful", gesture: "music_groove" };
+      return { mood: "joyful", gesture: "tender_tilt" };
     case "messaging_opened":
       return { mood: "curious", gesture: "curious_tilt" };
     case "video_watching":
-      return { mood: "relaxed", gesture: "relax_ease" };
+      return { mood: "relaxed", gesture: "complicit_wink" };
     case "social_post":
     case "web_published":
       return { mood: "enthusiastic", gesture: "enthusiastic_cheer" };
@@ -410,6 +439,55 @@ export function getReactionForProactiveCategory(
   }
 }
 
+const ACTION_SCENE_RE =
+  /(?:^|[^a-z0-9])(scene d'action|action scene|film d'action|action movie|combat|poursuite|car chase|chase|explosion|gunfight|fusillade|bataille|battle|boss fight|bagarre|stunt|cascade|fight scene|thriller|avengers|john wick|mission impossible|mad max|fast & furious|fast and furious|bande[- ]annonce|trailer)(?:$|[^a-z0-9])/i;
+
+export function isActionSceneCue(rawText: string): boolean {
+  const normalized = normalizeSearchableText(rawText).trim();
+  if (!normalized) return false;
+  return ACTION_SCENE_RE.test(normalized);
+}
+
+const CONVERSATIONAL_KISS_KEYWORDS: Array<{ id: string; re: RegExp }> = [
+  { id: "bonjour", re: /(?:^|[^a-z0-9])bonjour(?:$|[^a-z0-9])/i },
+  { id: "bonsoir", re: /(?:^|[^a-z0-9])bonsoir(?:$|[^a-z0-9])/i },
+  { id: "au revoir", re: /(?:^|[^a-z0-9])au[\s-]+revoir(?:$|[^a-z0-9])/i },
+  { id: "adore", re: /(?:^|[^a-z0-9])adore(?:$|[^a-z0-9])/i },
+  { id: "merci", re: /(?:^|[^a-z0-9])merci(?:$|[^a-z0-9])/i },
+  { id: "super", re: /(?:^|[^a-z0-9])super(?:$|[^a-z0-9])/i },
+];
+
+export function matchConversationalPostureTrigger(
+  rawText: string,
+  lastTriggeredAtMap: Map<string, number>,
+  now = Date.now(),
+  cooldownMs = 10_000
+): {
+  gesture: AvatarReactionGesture;
+  mood: CompanionMood;
+  matchedKeyword: string;
+} | null {
+  const normalized = normalizeSearchableText(rawText).trim();
+  if (!normalized) return null;
+
+  const lastAt = lastTriggeredAtMap.get("posture:blow_kiss");
+  if (lastAt !== undefined && now - lastAt < cooldownMs) {
+    return null;
+  }
+
+  for (const kw of CONVERSATIONAL_KISS_KEYWORDS) {
+    if (kw.re.test(normalized)) {
+      return {
+        gesture: "blow_kiss",
+        mood: "smile",
+        matchedKeyword: kw.id,
+      };
+    }
+  }
+
+  return null;
+}
+
 export function getHoldDurationMsForMood(mood: CompanionMood): number {
   switch (mood) {
     case "relaxed":
@@ -418,7 +496,91 @@ export function getHoldDurationMsForMood(mood: CompanionMood): number {
     case "curious":
     case "enthusiastic":
       return 24_000;
+    case "teasing":
+      return 14_000;
     default:
       return 18_000;
   }
 }
+
+export interface ProactiveEpisodeInfo {
+  catEp: string;
+  ruleId?: string;
+}
+
+export function getEpisodeInfoForProactiveCategory(
+  category: ProactiveCategory
+): ProactiveEpisodeInfo | null {
+  switch (category) {
+    case "video_watching":
+      return { catEp: "cat:video_watching", ruleId: "trigger-video" };
+    case "music_listening":
+      return { catEp: "cat:music_listening", ruleId: "trigger-music" };
+    case "messaging_opened":
+      return { catEp: "cat:messaging_opened", ruleId: "trigger-messaging" };
+    case "social_post":
+    case "web_published":
+      return { catEp: "cat:social_post", ruleId: "trigger-social-post" };
+    case "app_opened":
+      return { catEp: "cat:app_opened" };
+    default:
+      return null;
+  }
+}
+
+export function getEpisodeInfoForRuleId(ruleId: string): string | null {
+  switch (ruleId) {
+    case "trigger-video":
+      return "cat:video_watching";
+    case "trigger-music":
+      return "cat:music_listening";
+    case "trigger-messaging":
+      return "cat:messaging_opened";
+    case "trigger-social-post":
+      return "cat:social_post";
+    default:
+      return null;
+  }
+}
+
+export function canTriggerProactiveEpisode(params: {
+  catEp: string;
+  ruleId?: string;
+  rules: ActivityTriggerRule[];
+  activeEpisodes: Set<string>;
+  lastTriggeredAtMap: Map<string, number>;
+  now?: number;
+  minCategoryCooldownMs?: number;
+}): boolean {
+  const {
+    catEp,
+    ruleId,
+    rules,
+    activeEpisodes,
+    lastTriggeredAtMap,
+    now = Date.now(),
+    minCategoryCooldownMs = 60_000,
+  } = params;
+
+  if (activeEpisodes.has(catEp)) return false;
+  if (ruleId && activeEpisodes.has(`rule:${ruleId}`)) return false;
+
+  const rule = ruleId ? rules.find((r) => r.id === ruleId) : undefined;
+  if (rule && !rule.enabled) return false;
+
+  if (ruleId) {
+    const lastRuleAt = lastTriggeredAtMap.get(ruleId);
+    const ruleCooldownMs = Math.max(10_000, (rule?.cooldownSec ?? 60) * 1000);
+    if (lastRuleAt !== undefined && now - lastRuleAt < ruleCooldownMs) {
+      return false;
+    }
+  }
+
+  const lastCatAt = lastTriggeredAtMap.get(catEp);
+  if (lastCatAt !== undefined && now - lastCatAt < minCategoryCooldownMs) {
+    return false;
+  }
+
+  return true;
+}
+

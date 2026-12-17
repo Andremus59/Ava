@@ -3,6 +3,7 @@ import type {
   CompanionMemoryData,
   TranscriptEntry,
 } from "../types/companion";
+import { cleanCandidateFirstName } from "./userNameCadence";
 
 const MAX_FACTS = 60;
 const MAX_SESSIONS = 30;
@@ -28,22 +29,48 @@ export function getUnextractedTranscripts(
 
 export function extractLocalFactsFromTurns(
   turns: TranscriptEntry[],
-  language: CompanionLanguage
+  language: CompanionLanguage,
+  companionName?: string
 ): string[] {
   const isEn = language === "en";
   const found: string[] = [];
   const userTurns = turns.filter((t) => t.role === "user");
+  const excludedNames = companionName?.trim()
+    ? new Set([
+        companionName
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .toLowerCase()
+          .trim(),
+      ])
+    : undefined;
+
+  const extractValidName = (raw: string): string | null =>
+    cleanCandidateFirstName(raw, excludedNames);
 
   const patterns: Array<{ re: RegExp; fmt: (m: RegExpMatchArray) => string }> =
     isEn
       ? [
           {
-            re: /\bmy name is\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,30})/i,
-            fmt: (m) => `The user's name is ${m[1].trim()}.`,
+            re: /\bmy (?:first )?name(?:'s| is)\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ'-]{2,28}(?:\s+[A-ZÀ-ÖØ-Ý][a-zà-öø-ÿ'-]{1,28})?)/i,
+            fmt: (m) => {
+              const name = extractValidName(m[1]);
+              return name ? `The user's name is ${name}.` : "";
+            },
           },
           {
-            re: /\bi(?:'m| am)\s+called\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,30})/i,
-            fmt: (m) => `The user's name is ${m[1].trim()}.`,
+            re: /\bi(?:'m| am)\s+called\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ'-]{2,28}(?:\s+[A-ZÀ-ÖØ-Ý][a-zà-öø-ÿ'-]{1,28})?)/i,
+            fmt: (m) => {
+              const name = extractValidName(m[1]);
+              return name ? `The user's name is ${name}.` : "";
+            },
+          },
+          {
+            re: /\bcall me\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ'-]{2,28})/i,
+            fmt: (m) => {
+              const name = extractValidName(m[1]);
+              return name ? `The user's name is ${name}.` : "";
+            },
           },
           {
             re: /\bi live in\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,40})/i,
@@ -64,12 +91,32 @@ export function extractLocalFactsFromTurns(
         ]
       : [
           {
-            re: /\bje m['’]appelle\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,30})/i,
-            fmt: (m) => `L'utilisateur s'appelle ${m[1].trim()}.`,
+            re: /\bje m['’]appelle\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ'-]{2,28}(?:\s+[A-ZÀ-ÖØ-Ý][a-zà-öø-ÿ'-]{1,28})?)/i,
+            fmt: (m) => {
+              const name = extractValidName(m[1]);
+              return name ? `L'utilisateur s'appelle ${name}.` : "";
+            },
           },
           {
-            re: /\bmon pr[ée]nom est\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,30})/i,
-            fmt: (m) => `L'utilisateur s'appelle ${m[1].trim()}.`,
+            re: /\bmon pr[ée]nom(?:,?\s*c['’]est|\s+est)\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ'-]{2,28})/i,
+            fmt: (m) => {
+              const name = extractValidName(m[1]);
+              return name ? `L'utilisateur s'appelle ${name}.` : "";
+            },
+          },
+          {
+            re: /\bmoi,?\s+c['’]est\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ'-]{2,28})/i,
+            fmt: (m) => {
+              const name = extractValidName(m[1]);
+              return name ? `L'utilisateur s'appelle ${name}.` : "";
+            },
+          },
+          {
+            re: /\bappelle[- ]moi\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ'-]{2,28})/i,
+            fmt: (m) => {
+              const name = extractValidName(m[1]);
+              return name ? `L'utilisateur s'appelle ${name}.` : "";
+            },
           },
           {
             re: /\bj['’]habite\s+(?:[àa]|en|au|aux)\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ' -]{2,40})/i,
@@ -187,7 +234,8 @@ export function compileSessionLocally(params: {
 
   for (const candidate of extractLocalFactsFromTurns(
     unextracted,
-    params.language
+    params.language,
+    params.companionName
   )) {
     const norm = normalizeForDedup(candidate);
     if (!norm || existingNorm.has(norm)) continue;

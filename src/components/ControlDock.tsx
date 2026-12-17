@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Captions,
   CaptionsOff,
@@ -75,13 +75,23 @@ export function ControlDock({
   onHoverLeave,
 }: ControlDockProps) {
   const [draft, setDraft] = useState("");
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const copy = UI_COPY[language];
+
+  useEffect(() => {
+    if (textInputOpen) {
+      window.requestAnimationFrame(() => {
+        inputRef.current?.focus();
+      });
+    }
+  }, [textInputOpen]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!draft.trim()) return;
     onSendText(draft);
     setDraft("");
+    inputRef.current?.focus();
   };
 
   const shouldShow = visible || textInputOpen;
@@ -103,6 +113,7 @@ export function ControlDock({
           className="flex w-[min(21rem,calc(100vw-16px))] sm:w-96 items-center gap-1.5 sm:gap-2 rounded-xl border border-white/12 bg-zinc-950/90 p-1 sm:p-1.5 backdrop-blur-xl shadow-2xl"
         >
           <input
+            ref={inputRef}
             type="text"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}

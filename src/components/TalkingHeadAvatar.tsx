@@ -39,6 +39,7 @@ import {
 } from "../utils/shapeKeyMapper";
 
 export interface TalkingHeadHandle {
+  warmUpAudio: () => Promise<void>;
   streamPcmBase64: (base64: string) => Promise<void>;
   notifyStreamEnd: () => void;
   speakWavBase64: (wavBase64: string) => Promise<void>;
@@ -483,6 +484,104 @@ function registerCompanionMoods(head: TalkingHead): void {
       bodyRotateX: [0, 0.08, 0],
     },
   };
+  head.animEmojis["reaction_complicit_wink"] = {
+    dt: [220, 260, 420, 460],
+    rescale: [0, 0, 0, 1],
+    vs: {
+      mouthSmile: [0.58],
+      mouthSmileLeft: [0.25, 0.72, 0.65, 0.3],
+      eyeBlinkLeft: [0, 0.92, 0.92, 0],
+      eyeBlinkRight: [0, 0, 0, 0],
+      eyeSquintLeft: [0.2, 0.9, 0.85, 0.2],
+      cheekSquintLeft: [0.2, 0.72, 0.68, 0.2],
+      browDownLeft: [0, 0.45, 0.4, 0],
+      browOuterUpRight: [0, 0.28, 0.25, 0],
+      headRotateZ: [0, -0.09, -0.09, 0],
+      headRotateY: [0, 0.06, 0.05, 0],
+      bodyRotateX: [0, 0.04, 0.04, 0],
+      bodyRotateZ: [0, -0.05, -0.05, 0],
+    },
+  };
+  head.animEmojis["reaction_action_wide_eyes"] = {
+    dt: [200, 1500, 500],
+    rescale: [0, 1, 0],
+    vs: {
+      eyeWideLeft: [0, 0.88, 0.25],
+      eyeWideRight: [0, 0.88, 0.25],
+      browInnerUp: [0, 0.68, 0.2],
+      browOuterUpLeft: [0, 0.64, 0.2],
+      browOuterUpRight: [0, 0.64, 0.2],
+      mouthSmile: [0.45, 0.76, 0.4],
+      jawOpen: [0, 0.22, 0],
+      mouthOpen: [0, 0.28, 0],
+      headRotateX: [0, -0.09, 0],
+      bodyRotateX: [0, -0.06, 0],
+    },
+  };
+  head.animEmojis["reaction_tender_tilt"] = {
+    dt: [650, 1900, 700],
+    rescale: [0, 1, 0],
+    vs: {
+      mouthSmile: [0.35, 0.62, 0.35],
+      cheekSquintLeft: [0.2, 0.44, 0.2],
+      cheekSquintRight: [0.2, 0.44, 0.2],
+      eyeSquintLeft: [0.2, 0.46, 0.2],
+      eyeSquintRight: [0.2, 0.46, 0.2],
+      browInnerUp: [0.15, 0.32, 0.12],
+      headRotateZ: [0, 0.14, 0.04],
+      headRotateX: [0, 0.04, 0],
+      bodyRotateZ: [0, 0.06, 0],
+      bodyRotateY: [0, -0.05, 0],
+    },
+  };
+  head.animEmojis["reaction_sulky_pout"] = {
+    dt: [480, 2100, 620],
+    rescale: [0, 1, 0],
+    vs: {
+      browDownLeft: [0, 0.48, 0],
+      browDownRight: [0, 0.48, 0],
+      browInnerUp: [0, 0.42, 0],
+      eyeSquintLeft: [0, 0.58, 0],
+      eyeSquintRight: [0, 0.45, 0],
+      eyesRotateY: [0, 0.36, 0],
+      mouthFrownLeft: [0, 0.78, 0],
+      mouthFrownRight: [0, 0.78, 0],
+      mouthPucker: [0, 0.62, 0],
+      mouthRollLower: [0, 0.48, 0],
+      mouthPressLeft: [0, 0.35, 0],
+      mouthPressRight: [0, 0.35, 0],
+      headRotateY: [0, -0.14, 0],
+      headRotateZ: [0, -0.08, 0],
+      headRotateX: [0, 0.06, 0],
+      bodyRotateY: [0, -0.07, 0],
+    },
+  };
+  head.animEmojis["reaction_blow_kiss"] = {
+    dt: [260, 460, 460, 520],
+    rescale: [0, 0, 1, 0],
+    vs: {
+      eyeContact: [1],
+      eyesRotateY: [0],
+      bodyRotateY: [0],
+      browInnerUp: [0.3, 0.55, 0.45, 0.2],
+      eyeBlinkLeft: [0, 0.92, 0.92, 0],
+      eyeBlinkRight: [0],
+      eyeSquintLeft: [0.25, 0.85, 0.8, 0.35],
+      eyeSquintRight: [0.25, 0.42, 0.42, 0.35],
+      cheekSquintLeft: [0.3, 0.65, 0.6, 0.38],
+      cheekSquintRight: [0.3, 0.45, 0.45, 0.38],
+      noseSneerLeft: [0, 0.35, 0.3, 0],
+      noseSneerRight: [0, 0.35, 0.3, 0],
+      mouthSmile: [0.48, 0.08, 0.15, 0.72],
+      mouthPucker: [0, 0.92, 0.78, 0],
+      mouthFunnel: [0, 0.16, 0.12, 0],
+      viseme_U: [0, 0.85, 0.7, 0],
+      headRotateZ: [0, 0.06, 0.05, 0],
+      headRotateX: [0, -0.04, -0.03, 0],
+      bodyRotateX: [0, 0.05, 0.05, 0],
+      bodyRotateZ: [0, -0.05, -0.04, 0],
+    },
+  };
 }
 
 export const TalkingHeadAvatar = forwardRef<
@@ -717,6 +816,23 @@ export const TalkingHeadAvatar = forwardRef<
   useImperativeHandle(
     ref,
     () => ({
+      warmUpAudio: async () => {
+        const head = headRef.current;
+        if (!head) return;
+        try {
+          if (head.audioCtx.state === "suspended") {
+            await head.audioCtx.resume().catch(() => undefined);
+          }
+          await ensurePlaybackWorklet(head).catch(() => undefined);
+          configureAudioAnalyzer(head);
+          if (isAvatarReadyRef.current && !head.isStreaming && !head.isSpeaking) {
+            await ensureStreamingReady();
+          }
+        } catch {
+          // Non-fatal pre-warm failure; normal streaming initialization will retry
+        }
+      },
+
       streamPcmBase64: (base64: string) => {
         const epoch = streamEpochRef.current;
         const nextOp = streamOpChainRef.current.then(async () => {
@@ -742,10 +858,17 @@ export const TalkingHeadAvatar = forwardRef<
         streamOpChainRef.current = streamOpChainRef.current
           .then(async () => {
             if (epoch !== streamEpochRef.current) return;
-            pcmNormalizerRef.current.reset();
             const head = headRef.current;
             if (head && head.isStreaming) {
+              const targetRate = head.audioCtx.sampleRate || 24000;
+              const tailBuf = pcmNormalizerRef.current.flush(targetRate);
+              if (tailBuf.byteLength > 0) {
+                head.streamAudio({ audio: tailBuf });
+              }
+              pcmNormalizerRef.current.reset();
               head.streamNotifyEnd();
+            } else {
+              pcmNormalizerRef.current.reset();
             }
           })
           .catch(() => undefined);
@@ -831,6 +954,21 @@ export const TalkingHeadAvatar = forwardRef<
             case "enthusiastic_cheer":
               head.playGesture("reaction_enthusiastic_cheer", 2.8, false, 450);
               break;
+            case "complicit_wink":
+              head.playGesture("reaction_complicit_wink", 1.8, false, 320);
+              break;
+            case "action_wide_eyes":
+              head.playGesture("reaction_action_wide_eyes", 2.4, false, 300);
+              break;
+            case "tender_tilt":
+              head.playGesture("reaction_tender_tilt", 3.2, false, 580);
+              break;
+            case "sulky_pout":
+              head.playGesture("reaction_sulky_pout", 3.4, false, 520);
+              break;
+            case "blow_kiss":
+              head.playGesture("reaction_blow_kiss", 1.9, false, 300);
+              break;
             case "nod":
               head.playGesture("reaction_nod", 1.2, false, 300);
               break;
@@ -884,7 +1022,12 @@ export const TalkingHeadAvatar = forwardRef<
         syncDiagnosticOverrides(head);
       },
     }),
-    [clearRealtimeMouth, ensureStreamingReady, syncDiagnosticOverrides]
+    [
+      clearRealtimeMouth,
+      ensurePlaybackWorklet,
+      ensureStreamingReady,
+      syncDiagnosticOverrides,
+    ]
   );
 
   // Initialize TalkingHead engine once inside an isolated DOM container
@@ -1068,6 +1211,7 @@ export const TalkingHeadAvatar = forwardRef<
     head.lipsync["en"] = new LipsyncEn();
     registerCompanionMoods(head);
     configureAudioAnalyzer(head);
+    void ensurePlaybackWorklet(head).catch(() => undefined);
 
     const canvas = head.renderer?.domElement;
     if (canvas) {
@@ -1197,6 +1341,7 @@ export const TalkingHeadAvatar = forwardRef<
           }
         );
 
+        await ensurePlaybackWorklet(head).catch(() => undefined);
         if (loadTokenRef.current !== token) return;
         isAvatarReadyRef.current = true;
 
