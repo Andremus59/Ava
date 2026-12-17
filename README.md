@@ -4,6 +4,9 @@
 
 ## 🇫🇷 Ava v1.3.4 — Anti-écho vocal Windows, horloge multi-fuseaux en direct & rendu studio PBR
 
+<p align="center"><img width="390" height="586" alt="Ava v1.3.4" src="https://github.com/user-attachments/assets/dcf7c503-4071-41dd-b658-dbe00ca128b0" /></p>
+
+
 Cette mise à jour corrige définitivement les boucles de répétition vocale sous Windows, garantit des réponses horaires exactes en temps réel et franchit un cap visuel avec un éclairage studio trois points et des matériaux PBR affinés pour l'avatar 3D.
 
 ### 🛠️ Corrections audio & précision horaire
