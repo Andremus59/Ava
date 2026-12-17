@@ -37,6 +37,13 @@ import {
   inspectAndMapGltfShapeKeys,
   type ShapeKeyInspectionResult,
 } from "../utils/shapeKeyMapper";
+import {
+  applyPortraitStudioRig,
+  calibrateAvatarMaterials,
+  createPortraitStudioEnvironment,
+  type PortraitLightingRigState,
+  type StudioEnvironmentHandle,
+} from "../utils/avatarVisualTuning";
 
 export interface TalkingHeadHandle {
   warmUpAudio: () => Promise<void>;
@@ -614,7 +621,9 @@ export const TalkingHeadAvatar = forwardRef<
 ) {
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const headRef = useRef<TalkingHead | null>(null);
-  const fillLightRef = useRef<THREE.DirectionalLight | null>(null);
+  const studioRigRef = useRef<PortraitLightingRigState | null>(null);
+  const studioEnvRef = useRef<StudioEnvironmentHandle | null>(null);
+  const allowShadowsRef = useRef(false);
   const isAvatarReadyRef = useRef(false);
   const loadTokenRef = useRef(0);
 
@@ -700,18 +709,13 @@ export const TalkingHeadAvatar = forwardRef<
     onShapeKeysDetectedRef.current = onShapeKeysDetected;
   }, [onShapeKeysDetected]);
 
-  const attachStudioThreePointFill = useCallback((head: TalkingHead) => {
-    if (!head.scene) return;
-    if (fillLightRef.current && fillLightRef.current.parent === head.scene) {
-      return;
-    }
-    // Soft cool-neutral fill light opposite the warm key light
-    const fillLight = new THREE.DirectionalLight(0xd9e8ff, 7.5);
-    fillLight.position.set(-2.2, 1.45, 2.0);
-    fillLight.target.position.set(0, 1.35, 0);
-    head.scene.add(fillLight);
-    head.scene.add(fillLight.target);
-    fillLightRef.current = fillLight;
+  const applyVisualRealismTuning = useCallback((head: TalkingHead) => {
+    applyPortraitStudioRig(head, studioRigRef, allowShadowsRef.current);
+    calibrateAvatarMaterials(
+      head.armature,
+      head.renderer,
+      allowShadowsRef.current
+    );
   }, []);
 
   const clearRealtimeMouth = useCallback((head: TalkingHead | null) => {
@@ -1048,6 +1052,7 @@ export const TalkingHeadAvatar = forwardRef<
     const dpr = window.devicePixelRatio || 1;
     const targetRatio = webglCheck.isSoftware ? 1 : Math.min(1.5, dpr);
     const modelPixelRatio = targetRatio / dpr;
+    allowShadowsRef.current = !webglCheck.isSoftware;
 
     let head: TalkingHead;
     try {
@@ -1066,18 +1071,18 @@ export const TalkingHeadAvatar = forwardRef<
         cameraRotateEnable: true,
         cameraPanEnable: false,
         cameraZoomEnable: false,
-        // 3-Point Studio Lighting (Ambient + Warm Key + Hair/Shoulder Contour Rim)
-        lightAmbientColor: 0xfff8f2,
-        lightAmbientIntensity: 1.5,
-        lightDirectColor: 0xffe6cf,
-        lightDirectIntensity: 20,
+        // Calibrated Portrait Studio Lighting (Low Ambient + Warm Key + Hair Rim)
+        lightAmbientColor: 0xfff4ea,
+        lightAmbientIntensity: 0.22,
+        lightDirectColor: 0xffe7d1,
+        lightDirectIntensity: 2.65,
         lightDirectPhi: 0.92,
         lightDirectTheta: 0.62,
-        lightSpotColor: 0xc2d8ff,
-        lightSpotIntensity: 24,
+        lightSpotColor: 0xcbe0ff,
+        lightSpotIntensity: 13.5,
         lightSpotPhi: 1.05,
         lightSpotTheta: 3.55,
-        lightSpotDispersion: 1.3,
+        lightSpotDispersion: 0.72,
         avatarMood: "neutral",
         avatarIdleEyeContact: 0.45,
         avatarIdleHeadMove: 0.45,
@@ -1213,6 +1218,21 @@ export const TalkingHeadAvatar = forwardRef<
     configureAudioAnalyzer(head);
     void ensurePlaybackWorklet(head).catch(() => undefined);
 
+    const installStudioEnvironment = () => {
+      if (!head.renderer || !head.scene) return;
+      const prevSceneEnv = head.scene.environment;
+      studioEnvRef.current?.dispose();
+      const nextEnv = createPortraitStudioEnvironment(head.renderer);
+      if (prevSceneEnv && prevSceneEnv !== nextEnv.envMap) {
+        prevSceneEnv.dispose();
+      }
+      head.scene.environment = nextEnv.envMap;
+      studioEnvRef.current = nextEnv;
+      applyPortraitStudioRig(head, studioRigRef, allowShadowsRef.current);
+    };
+
+    installStudioEnvironment();
+
     const canvas = head.renderer?.domElement;
     if (canvas) {
       canvas.style.background = "transparent";
@@ -1225,6 +1245,14 @@ export const TalkingHeadAvatar = forwardRef<
     };
     const handleContextRestored = () => {
       setContextLost(false);
+      installStudioEnvironment();
+      if (head.armature && head.renderer) {
+        calibrateAvatarMaterials(
+          head.armature,
+          head.renderer,
+          allowShadowsRef.current
+        );
+      }
       head.start();
     };
 
@@ -1238,7 +1266,7 @@ export const TalkingHeadAvatar = forwardRef<
       pcmNormalizerRef.current.reset();
       loadTokenRef.current += 1;
       isAvatarReadyRef.current = false;
-      fillLightRef.current = null;
+      studioRigRef.current = null;
       canvas?.removeEventListener("webglcontextlost", handleContextLost);
       canvas?.removeEventListener(
         "webglcontextrestored",
@@ -1249,7 +1277,13 @@ export const TalkingHeadAvatar = forwardRef<
         head.stopSpeaking();
         head.stop();
         head.controls?.dispose?.();
+        studioEnvRef.current?.dispose();
+        studioEnvRef.current = null;
         if (head.scene) {
+          if (head.scene.environment) {
+            head.scene.environment.dispose();
+            head.scene.environment = null;
+          }
           head.clearThree(head.scene);
         }
         head.renderer?.dispose();
@@ -1277,7 +1311,7 @@ export const TalkingHeadAvatar = forwardRef<
     isAvatarReadyRef.current = false;
     manualShapeKeysRef.current = {};
     latestInspectionRef.current = null;
-    fillLightRef.current = null;
+    studioRigRef.current = null;
     setIsLoading(true);
     setLoadProgress(0);
     setLoadErrorCode(null);
@@ -1379,7 +1413,7 @@ export const TalkingHeadAvatar = forwardRef<
             !shareUnderlyingMorphIndex(oMt, head.mtAvatar["mouthFunnel"])
         );
 
-        attachStudioThreePointFill(head);
+        applyVisualRealismTuning(head);
         configureAudioAnalyzer(head);
         applyCameraBustFraming(
           head,
@@ -1409,7 +1443,7 @@ export const TalkingHeadAvatar = forwardRef<
       }
     })();
   }, [
-    attachStudioThreePointFill,
+    applyVisualRealismTuning,
     deferLoad,
     modelBaseline,
     modelBaselineKey,

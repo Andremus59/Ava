@@ -16,7 +16,10 @@ import {
   performClientFallbackWebSearch,
   shouldTriggerWebSearch,
 } from "./clientWebSearch";
-import { extractRepetitivePatterns } from "./lexicalVariety";
+import {
+  deduplicateRepeatedSentences,
+  extractRepetitivePatterns,
+} from "./lexicalVariety";
 
 declare const process:
   | {
@@ -123,7 +126,7 @@ export function getVoiceDictionDirective(
     return "\n\n[Voice & Accent: Speak strictly in native American English. Never use a French accent.]";
   }
   if (voiceName.startsWith("fr-") || language === "fr") {
-    return "\n\n[Diction & Articulation : Parle un français métropolitain clair, posé et bien articulé. Prononce distinctement chaque syllabe, les voyelles initiales (ex. « é- »), les voyelles nasales (« an/en/on/in ») et les prénoms (ex. « André ») sans jamais élider, avaler ni écraser de lettres.]";
+    return "\n\n[Voix & Diction : Parle un français métropolitain naturel, posé et fluide, en articulant nettement les mots sans précipitation et sans jamais répéter tes phrases.]";
   }
   return "";
 }
@@ -631,7 +634,7 @@ export async function directStreamChat(params: {
       }
     }
     return {
-      text: fullText.trim(),
+      text: deduplicateRepeatedSentences(fullText),
       sources,
       searchEntryPoint,
     };
@@ -900,7 +903,7 @@ export async function directChatLiveTurn(params: {
   });
 
   return {
-    text: fullTranscript.trim(),
+    text: deduplicateRepeatedSentences(fullTranscript),
     sources: preSources,
     searchEntryPoint: preSearchEntryPoint,
     webSearchNotice,

@@ -266,3 +266,56 @@ export function buildLexicalVarietyInstruction(
   }
   return parts.join(" ");
 }
+
+/**
+ * Collapses immediate consecutive duplicate sentences (e.g., if a model stutters
+ * or repeats the exact same phrase 2-4 times in a single reply) while keeping
+ * natural non-duplicate content and leading mood tags intact.
+ */
+export function deduplicateRepeatedSentences(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return "";
+
+  const tagMatch = trimmed.match(/^(\[(?:mood|humeur)\s*:\s*[^\]]+\]\s*)/i);
+  const leadingTag = tagMatch?.[1] ?? "";
+  const body = leadingTag ? trimmed.slice(leadingTag.length).trim() : trimmed;
+  if (!body) return leadingTag.trim();
+
+  // Split into sentences retaining trailing punctuation
+  const segments = body.match(/[^.!?…\n]+[.!?…]*|\n+/g);
+  if (!segments || segments.length <= 1) return trimmed;
+
+  const normalizeKey = (s: string) =>
+    s
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^\p{L}\p{N}\s]/gu, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const deduped: string[] = [];
+  let prevKey = "";
+
+  for (const seg of segments) {
+    if (/^\n+$/.test(seg)) {
+      deduped.push(seg);
+      continue;
+    }
+    const cleanSeg = seg.trim();
+    if (!cleanSeg) continue;
+    const key = normalizeKey(cleanSeg);
+    if (key.length >= 6 && key === prevKey) {
+      continue;
+    }
+    prevKey = key;
+    deduped.push(cleanSeg);
+  }
+
+  const rebuilt = deduped
+    .join(" ")
+    .replace(/\s*\n+\s*/g, "\n")
+    .trim();
+  return leadingTag ? `${leadingTag.trim()} ${rebuilt}` : rebuilt;
+}
+

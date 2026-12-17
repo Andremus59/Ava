@@ -43,7 +43,17 @@ import {
   shouldUseDirectGeminiClient,
 } from "../utils/apiTransport";
 import { shouldTriggerWebSearch } from "../utils/clientWebSearch";
-import { buildLexicalVarietyInstruction } from "../utils/lexicalVariety";
+import {
+  buildLexicalVarietyInstruction,
+  deduplicateRepeatedSentences,
+} from "../utils/lexicalVariety";
+import {
+  buildGetCurrentTimeTool,
+  buildLiveTimeContextBlock,
+  extractUserLocationFromFacts,
+  getSafeDeviceTimeZone,
+  resolveTimeForLocationAsync,
+} from "../utils/timeContext";
 import {
   USER_FIRST_NAME_INTERVAL_MS,
   buildUserFirstNameCadenceInstruction,
@@ -136,6 +146,56 @@ function downsampleBuffer(
     offsetBuffer = nextOffsetBuffer;
   }
   return result;
+}
+
+const LIVE_CLOCK_BLOCK_RE =
+  /\[(?:LIVE CLOCK & TIMEZONE REFERENCE|HORLOGE EN DIRECT ET FUSEAU HORAIRE)\][\s\S]*?(?=\n\n|$)/g;
+
+function injectFreshLiveClock(
+  baseInstruction: string,
+  language: CompanionLanguage,
+  facts: MemoryFact[]
+): string {
+  const freshClock = buildLiveTimeContextBlock(language, facts);
+  if (LIVE_CLOCK_BLOCK_RE.test(baseInstruction)) {
+    LIVE_CLOCK_BLOCK_RE.lastIndex = 0;
+    return baseInstruction.replace(LIVE_CLOCK_BLOCK_RE, freshClock);
+  }
+  return `${freshClock}\n\n${baseInstruction}`;
+}
+
+function normalizeEchoComparison(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isLikelyEchoTranscript(
+  inputCandidate: string,
+  companionText: string
+): boolean {
+  const normIn = normalizeEchoComparison(inputCandidate);
+  const normComp = normalizeEchoComparison(companionText);
+  if (!normIn || !normComp) return false;
+  if (normIn.length >= 6 && normComp.includes(normIn)) {
+    return true;
+  }
+  const inWords = normIn.split(" ").filter((w) => w.length >= 2);
+  if (inWords.length >= 3) {
+    const compWords = new Set(normComp.split(" "));
+    let matches = 0;
+    for (const w of inWords) {
+      if (compWords.has(w)) matches++;
+    }
+    if (matches / inWords.length >= 0.7) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function buildLiveInstructionWithRecentHistory(
@@ -360,11 +420,16 @@ export function useCompanionLive({
   const proactiveModeEnabledRef = useRef(proactiveModeEnabled);
   const prevProactiveModeRef = useRef(proactiveModeEnabled);
   const activityTriggersRef = useRef<ActivityTriggerRule[]>(activityTriggers);
+  const memoryFactsRef = useRef<MemoryFact[]>(memoryFacts);
   const transcriptsRef = useRef<TranscriptEntry[]>(transcripts);
 
-  // TalkingHead audio playback sync refs
+  // TalkingHead audio playback sync & Windows acoustic echo guard refs
   const headSpeakingRef = useRef(false);
   const headAudioLevelRef = useRef(0);
+  const micEchoGuardUntilRef = useRef(0);
+  const silentPcmCacheRef = useRef<Map<number, string>>(new Map());
+  const lastCompanionSpokenTextRef = useRef("");
+  const lastCompanionSpokenAtRef = useRef(0);
 
   // Screen capture refs
   const screenStreamRef = useRef<MediaStream | null>(null);
@@ -463,6 +528,19 @@ export function useCompanionLive({
     companionNameRef.current = companionName;
   }, [companionName]);
 
+  useEffect(() => {
+    memoryFactsRef.current = memoryFacts;
+  }, [memoryFacts]);
+
+  const getSilentPcm16Base64 = useCallback((sampleCount: number): string => {
+    const safeCount = Math.max(1, sampleCount);
+    const cached = silentPcmCacheRef.current.get(safeCount);
+    if (cached) return cached;
+    const encoded = uint8ArrayToBase64(new Uint8Array(safeCount * 2));
+    silentPcmCacheRef.current.set(safeCount, encoded);
+    return encoded;
+  }, []);
+
   const buildFirstNameCue = useCallback(() => {
     return buildUserFirstNameCadenceInstruction({
       firstName: userFirstNameRef.current,
@@ -480,13 +558,19 @@ export function useCompanionLive({
 
   const pushUpdatedLiveInstruction = useCallback(() => {
     if (!isLiveConnectedRef.current) return;
-    const refreshedInstruction = buildLiveInstructionWithRecentHistory(
+    // Update live clock, location, lexical variety, and first-name cadence without re-echoing prior replies
+    const freshBase = injectFreshLiveClock(
       systemInstructionRef.current,
-      transcriptsRef.current,
-      companionNameRef.current,
       languageRef.current,
-      buildFirstNameCue()
+      memoryFactsRef.current
     );
+    const refreshedInstruction = [
+      freshBase,
+      buildLexicalVarietyInstruction(transcriptsRef.current, languageRef.current),
+      buildFirstNameCue(),
+    ]
+      .filter(Boolean)
+      .join("\n\n");
     if (directLiveSessionRef.current) {
       try {
         directLiveSessionRef.current.sendContextUpdate({
@@ -585,6 +669,32 @@ export function useCompanionLive({
     transcripts,
   ]);
 
+  const prevLocationKeyRef = useRef<string | null>(
+    extractUserLocationFromFacts(memoryFacts, language)?.timeZone ?? null
+  );
+
+  useEffect(() => {
+    const loc = extractUserLocationFromFacts(memoryFacts, language);
+    const nextKey = loc ? `${loc.label}|${loc.timeZone}` : null;
+    if (prevLocationKeyRef.current === nextKey) return;
+    prevLocationKeyRef.current = nextKey;
+
+    if (
+      isLiveConnectedRef.current &&
+      wsRef.current &&
+      wsRef.current.readyState === WebSocket.OPEN
+    ) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: "setUserContext",
+          userLocation: loc,
+          clientTimeZone: getSafeDeviceTimeZone(),
+        })
+      );
+    }
+    pushUpdatedLiveInstruction();
+  }, [language, memoryFacts, pushUpdatedLiveInstruction]);
+
   useEffect(() => {
     webSearchEnabledRef.current = webSearchEnabled;
     if (!webSearchEnabled) {
@@ -603,26 +713,19 @@ export function useCompanionLive({
     }
     if (isLiveConnectedRef.current && directLiveSessionRef.current) {
       const activeSession = directLiveSessionRef.current;
-      if (webSearchEnabled) {
-        void loadGenAiSdk()
-          .then(({ Type }) => {
-            if (directLiveSessionRef.current !== activeSession) return;
-            activeSession.sendContextUpdate({
-              tools: {
-                tools: [{ functionDeclarations: [buildClientSearchWebTool(Type)] }],
-              },
-            });
-          })
-          .catch(() => undefined);
-      } else {
-        try {
+      void loadGenAiSdk()
+        .then(({ Type }) => {
+          if (directLiveSessionRef.current !== activeSession) return;
+          const decls = webSearchEnabled
+            ? [buildGetCurrentTimeTool(Type), buildClientSearchWebTool(Type)]
+            : [buildGetCurrentTimeTool(Type)];
           activeSession.sendContextUpdate({
-            tools: { tools: [] },
+            tools: {
+              tools: [{ functionDeclarations: decls }],
+            },
           });
-        } catch {
-          // Ignore if mid-call tool update is unsupported on active direct session
-        }
-      }
+        })
+        .catch(() => undefined);
     }
   }, [webSearchEnabled]);
 
@@ -719,9 +822,18 @@ export function useCompanionLive({
   }, [companionState, aiMood]);
 
   const handleHeadSpeechStateChange = useCallback((speaking: boolean) => {
+    const wasSpeaking = headSpeakingRef.current;
     headSpeakingRef.current = speaking;
-    if (!speaking) {
+    if (speaking) {
+      micEchoGuardUntilRef.current = Math.max(
+        micEchoGuardUntilRef.current,
+        Date.now() + 800
+      );
+    } else {
       headAudioLevelRef.current = 0;
+      if (wasSpeaking) {
+        micEchoGuardUntilRef.current = Date.now() + 650;
+      }
     }
   }, []);
 
@@ -747,10 +859,12 @@ export function useCompanionLive({
     (role: "user" | "companion", text: string) => {
       const cleaned =
         role === "companion"
-          ? parseAndStripEmotionTags(text).cleanText
+          ? deduplicateRepeatedSentences(parseAndStripEmotionTags(text).cleanText)
           : text.trim();
       if (!cleaned) return;
       if (role === "companion") {
+        lastCompanionSpokenTextRef.current = cleaned;
+        lastCompanionSpokenAtRef.current = Date.now();
         recordCompanionSpeechForFirstName(cleaned);
       }
       const entry: TranscriptEntry = {
@@ -855,8 +969,12 @@ export function useCompanionLive({
     const rawOut = pendingOutputRawRef.current.trim();
     if (rawOut) {
       pendingOutputRawRef.current = "";
-      const cleanedOut = parseAndStripEmotionTags(rawOut).cleanText;
+      const cleanedOut = deduplicateRepeatedSentences(
+        parseAndStripEmotionTags(rawOut).cleanText
+      );
       if (cleanedOut) {
+        lastCompanionSpokenTextRef.current = cleanedOut;
+        lastCompanionSpokenAtRef.current = now;
         recordCompanionSpeechForFirstName(cleanedOut);
         additions.push({
           id: `${now + 1}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1207,6 +1325,7 @@ export function useCompanionLive({
     playerRef.current?.clear();
     headSpeakingRef.current = false;
     headAudioLevelRef.current = 0;
+    micEchoGuardUntilRef.current = 0;
     setCompanionState("idle");
   }, [cleanupAudioInput, clearFirstNameRefreshTimer, clearLiveTextWatchdog, flushPendingTranscripts, talkingHeadRef]);
 
@@ -1314,6 +1433,17 @@ export function useCompanionLive({
               ? downsampleBuffer(rawInput, audioCtx.sampleRate, 16000)
               : rawInput;
 
+          // Gate microphone audio while Ava speaks (+650ms tail) so Windows speaker echo never loops back into Live VAD
+          const isEchoGuarded =
+            headSpeakingRef.current ||
+            Boolean(playerRef.current?.isPlaying()) ||
+            Date.now() < micEchoGuardUntilRef.current;
+          if (isEchoGuarded) {
+            micLevelRef.current = 0;
+            onPcmChunk(getSilentPcm16Base64(resampled.length));
+            return;
+          }
+
           const rms = computeRms(resampled);
           micLevelRef.current = Math.min(1, rms * 5.5);
           onPcmChunk(float32ToPcm16Base64(resampled));
@@ -1337,6 +1467,10 @@ export function useCompanionLive({
     const handleLiveAudioOut = (pcmBase64: string) => {
       clearLiveTextWatchdog();
       isThinkingRef.current = false;
+      micEchoGuardUntilRef.current = Math.max(
+        micEchoGuardUntilRef.current,
+        Date.now() + 900
+      );
       const epoch = liveTurnEpochRef.current;
       liveAudioChainRef.current = liveAudioChainRef.current
         .then(async () => {
@@ -1347,6 +1481,32 @@ export function useCompanionLive({
     };
 
     const handleInputTranscript = (txt: string) => {
+      const combinedCandidate = `${pendingInputTextRef.current}${txt}`.trim();
+      const recentCompanion =
+        pendingOutputRawRef.current ||
+        (Date.now() - lastCompanionSpokenAtRef.current < 12_000
+          ? lastCompanionSpokenTextRef.current
+          : "");
+      const inEchoWindow =
+        headSpeakingRef.current ||
+        Boolean(playerRef.current?.isPlaying()) ||
+        Date.now() < micEchoGuardUntilRef.current;
+      if (
+        inEchoWindow &&
+        (!combinedCandidate ||
+          !pendingInputTextRef.current.trim() ||
+          isLikelyEchoTranscript(combinedCandidate, recentCompanion))
+      ) {
+        return;
+      }
+      if (
+        recentCompanion &&
+        Date.now() - lastCompanionSpokenAtRef.current < 6_000 &&
+        isLikelyEchoTranscript(combinedCandidate, recentCompanion)
+      ) {
+        return;
+      }
+
       lastUserActivityAtRef.current = Date.now();
       pendingIgnoredReminderAtRef.current = null;
       sulkyPoutFiredForReminderRef.current = false;
@@ -1383,11 +1543,14 @@ export function useCompanionLive({
         pendingInputTextRef.current = "";
       }
       pendingOutputRawRef.current += txt;
-      const { cleanText, mood } = parseAndStripEmotionTags(
+      const { cleanText: rawClean, mood } = parseAndStripEmotionTags(
         pendingOutputRawRef.current
       );
+      const cleanText = deduplicateRepeatedSentences(rawClean);
       if (mood) setAiMood(mood);
       if (cleanText) {
+        lastCompanionSpokenTextRef.current = cleanText;
+        lastCompanionSpokenAtRef.current = Date.now();
         if (/[\s.,!?;:…)"'»]$/.test(cleanText)) {
           triggerConversationalPostureFromText(cleanText);
         }
@@ -1406,6 +1569,7 @@ export function useCompanionLive({
       playerRef.current?.clear();
       headSpeakingRef.current = false;
       headAudioLevelRef.current = 0;
+      micEchoGuardUntilRef.current = 0;
       isThinkingRef.current = false;
       flushPendingTranscripts();
     };
@@ -1421,37 +1585,6 @@ export function useCompanionLive({
         .catch(() => undefined);
       isThinkingRef.current = false;
       flushPendingTranscripts();
-
-      // Refresh lexical anti-repetition & first-name cadence cues mid-session
-      const refreshedInstruction = buildLiveInstructionWithRecentHistory(
-        systemInstructionRef.current,
-        transcriptsRef.current,
-        companionNameRef.current,
-        languageRef.current,
-        buildFirstNameCue()
-      );
-      if (directLiveSessionRef.current) {
-        try {
-          directLiveSessionRef.current.sendContextUpdate({
-            systemInstruction:
-              refreshedInstruction +
-              getVoiceDictionDirective(voiceRef.current, languageRef.current),
-          });
-        } catch {
-          // Ignore if session is closing or context update unsupported
-        }
-      } else if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        try {
-          wsRef.current.send(
-            JSON.stringify({
-              type: "updateInstruction",
-              systemInstruction: refreshedInstruction,
-            })
-          );
-        } catch {
-          // Ignore
-        }
-      }
     };
 
     // 2A. Standalone Electron file:// mode (no backend URL): direct @google/genai Live session
@@ -1462,14 +1595,19 @@ export function useCompanionLive({
           createDirectAiClient(true),
         ]);
         const clientSearchWebTool = buildClientSearchWebTool(Type);
+        const clientTimeTool = buildGetCurrentTimeTool(Type);
         let ready = false;
         let useSearchTool = webSearchEnabledRef.current;
-        let useNativeProactivity = proactiveModeEnabledRef.current;
 
-        const connectDirect = async (
-          withTool: boolean,
-          withProactivity: boolean
-        ) => {
+        const connectDirect = async (withSearchTool: boolean) => {
+          const toolDeclarations = withSearchTool
+            ? [clientTimeTool, clientSearchWebTool]
+            : [clientTimeTool];
+          const freshInstruction = injectFreshLiveClock(
+            systemInstructionRef.current,
+            languageRef.current,
+            memoryFactsRef.current
+          );
           const session = await liveAi.live.connect({
             model: "gemini-4-live",
             config: {
@@ -1481,15 +1619,10 @@ export function useCompanionLive({
               },
               inputAudioTranscription: {},
               outputAudioTranscription: {},
-              ...(withProactivity
-                ? { proactivity: { proactiveAudio: true, proactiveVideo: true } }
-                : {}),
-              ...(withTool
-                ? { tools: [{ functionDeclarations: [clientSearchWebTool] }] }
-                : {}),
+              tools: [{ functionDeclarations: toolDeclarations }],
               systemInstruction:
                 buildLiveInstructionWithRecentHistory(
-                  systemInstructionRef.current,
+                  freshInstruction,
                   transcriptsRef.current,
                   companionNameRef.current,
                   languageRef.current,
@@ -1505,6 +1638,39 @@ export function useCompanionLive({
                   void (async () => {
                     const responses = await Promise.all(
                       toolCalls.map(async (call) => {
+                        if (call.name === "get_current_time") {
+                          const locArg = String(
+                            (call.args as { location?: unknown })?.location ?? ""
+                          ).trim();
+                          const resolved = await resolveTimeForLocationAsync(
+                            locArg,
+                            {
+                              language: languageRef.current,
+                              facts: memoryFactsRef.current,
+                              fallbackTimeZone: getSafeDeviceTimeZone(),
+                            }
+                          );
+                          return {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: resolved.ok,
+                              location: resolved.locationLabel,
+                              timeZone: resolved.timeZone,
+                              date: resolved.dateIso,
+                              time24: resolved.time24,
+                              utcOffset: resolved.utcOffset,
+                              formatted:
+                                languageRef.current === "en"
+                                  ? resolved.formattedEn
+                                  : resolved.formattedFr,
+                              isMultiZoneCountryDefault: Boolean(
+                                resolved.isMultiZoneCountryDefault
+                              ),
+                              ...(resolved.error ? { error: resolved.error } : {}),
+                            },
+                          };
+                        }
                         if (call.name === "search_web") {
                           const query = String(
                             (call.args as { query?: unknown })?.query ?? ""
@@ -1575,8 +1741,6 @@ export function useCompanionLive({
                 for (const part of content?.modelTurn?.parts ?? []) {
                   if (part.inlineData?.data) {
                     handleLiveAudioOut(part.inlineData.data);
-                  } else if (part.text) {
-                    handleOutputTranscript(part.text);
                   }
                 }
                 if (content?.inputTranscription?.text) {
@@ -1616,22 +1780,11 @@ export function useCompanionLive({
 
         let session;
         try {
-          session = await connectDirect(useSearchTool, useNativeProactivity);
+          session = await connectDirect(useSearchTool);
         } catch (firstErr) {
-          const firstMsg = (
-            firstErr instanceof Error ? firstErr.message : String(firstErr || "")
-          ).toLowerCase();
-          if (
-            useNativeProactivity &&
-            (firstMsg.includes("proactiv") ||
-              firstMsg.includes("invalid_argument") ||
-              firstMsg.includes("1007"))
-          ) {
-            useNativeProactivity = false;
-            session = await connectDirect(useSearchTool, false);
-          } else if (useSearchTool) {
+          if (useSearchTool) {
             useSearchTool = false;
-            session = await connectDirect(false, useNativeProactivity);
+            session = await connectDirect(false);
             const reasonDetail = formatTransportError(
               firstErr,
               languageRef.current,
@@ -1661,7 +1814,6 @@ export function useCompanionLive({
         isLiveConnectedRef.current = true;
         setIsLiveConnected(true);
         setIsConnecting(false);
-        pushUpdatedLiveInstruction();
 
         void (async () => {
           const immediateFrame =
@@ -1697,11 +1849,20 @@ export function useCompanionLive({
     wsRef.current = ws;
 
     ws.onopen = () => {
+      const freshInstruction = injectFreshLiveClock(
+        systemInstructionRef.current,
+        languageRef.current,
+        memoryFactsRef.current
+      );
+      const userLocation = extractUserLocationFromFacts(
+        memoryFactsRef.current,
+        languageRef.current
+      );
       ws.send(
         JSON.stringify({
           type: "init",
           systemInstruction: buildLiveInstructionWithRecentHistory(
-            systemInstructionRef.current,
+            freshInstruction,
             transcriptsRef.current,
             companionNameRef.current,
             languageRef.current,
@@ -1711,6 +1872,8 @@ export function useCompanionLive({
           language: languageRef.current,
           webSearchEnabled: webSearchEnabledRef.current,
           proactiveModeEnabled: proactiveModeEnabledRef.current,
+          clientTimeZone: getSafeDeviceTimeZone(),
+          userLocation,
         })
       );
     };
@@ -1733,7 +1896,6 @@ export function useCompanionLive({
           isLiveConnectedRef.current = true;
           setIsLiveConnected(true);
           setIsConnecting(false);
-          pushUpdatedLiveInstruction();
 
           void (async () => {
             const immediateFrame =
@@ -2065,8 +2227,13 @@ export function useCompanionLive({
 
       try {
         const firstNameCue = buildFirstNameCue();
-        const turnSystemInstruction = [
+        const freshBaseInstruction = injectFreshLiveClock(
           systemInstructionRef.current,
+          languageRef.current,
+          memoryFactsRef.current
+        );
+        const turnSystemInstruction = [
+          freshBaseInstruction,
           buildLexicalVarietyInstruction(
             transcriptsRef.current,
             languageRef.current
@@ -2077,8 +2244,9 @@ export function useCompanionLive({
           .join("\n\n");
 
         const commitCompanionReply = (rawReplyText: string) => {
-          const { cleanText: reply, mood } =
+          const { cleanText: rawReply, mood } =
             parseAndStripEmotionTags(rawReplyText);
+          const reply = deduplicateRepeatedSentences(rawReply);
           if (mood) setAiMood(mood);
           if (reply && !chatAbort.signal.aborted) {
             appendTranscript("companion", reply);
@@ -2962,8 +3130,13 @@ export function useCompanionLive({
             text: t.text,
           }));
         const firstNameCue = buildFirstNameCue();
-        const proactiveSystemInstruction = [
+        const freshProactiveBase = injectFreshLiveClock(
           systemInstructionRef.current,
+          languageRef.current,
+          memoryFactsRef.current
+        );
+        const proactiveSystemInstruction = [
+          freshProactiveBase,
           buildLexicalVarietyInstruction(
             transcriptsRef.current,
             languageRef.current
@@ -3120,7 +3293,8 @@ export function useCompanionLive({
           }
         }
 
-        const { cleanText: reply, mood } = parseAndStripEmotionTags(rawReply);
+        const { cleanText: rawReplyClean, mood } = parseAndStripEmotionTags(rawReply);
+        const reply = deduplicateRepeatedSentences(rawReplyClean);
         if (mood) setAiMood(mood);
         if (reply && !abort.signal.aborted) {
           recentProactiveMessagesRef.current = [

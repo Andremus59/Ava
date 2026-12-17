@@ -22,7 +22,15 @@ import {
   loadAndReconcileServerMemoryState,
   saveServerMemoryState,
 } from "./server/sessionMemoryStore.ts";
-import { extractRepetitivePatterns } from "./src/utils/lexicalVariety.ts";
+import {
+  deduplicateRepeatedSentences,
+  extractRepetitivePatterns,
+} from "./src/utils/lexicalVariety.ts";
+import {
+  buildGetCurrentTimeTool,
+  buildLiveTimeContextBlock,
+  resolveTimeForLocationAsync,
+} from "./src/utils/timeContext.ts";
 
 let searchGroundingCooldownUntil = 0;
 const SEARCH_COOLDOWN_MS = 60_000;
@@ -34,6 +42,9 @@ function markSearchGroundingQuotaHit() {
 function canUseNativeSearchGrounding(): boolean {
   return Date.now() >= searchGroundingCooldownUntil;
 }
+
+const GET_CURRENT_TIME_TOOL_DECLARATION: FunctionDeclaration =
+  buildGetCurrentTimeTool(Type);
 
 const SEARCH_WEB_TOOL_DECLARATION: FunctionDeclaration = {
   name: "search_web",
@@ -50,6 +61,23 @@ const SEARCH_WEB_TOOL_DECLARATION: FunctionDeclaration = {
     required: ["query"],
   },
 };
+
+function ensureClockInInstruction(
+  baseInstruction: string,
+  language: "fr" | "en",
+  clientTimeZone?: string
+): string {
+  if (
+    baseInstruction.includes("[HORLOGE EN DIRECT") ||
+    baseInstruction.includes("[LIVE CLOCK")
+  ) {
+    return baseInstruction;
+  }
+  const clockBlock = buildLiveTimeContextBlock(language, undefined, {
+    clientTimeZone,
+  });
+  return `${clockBlock}\n\n${baseInstruction}`;
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === "production";
@@ -249,7 +277,7 @@ function getServerAccentNote(
     return "\n\n[Voice & Accent: Speak strictly in native American English. Never use a French accent.]";
   }
   if (voiceName.startsWith("fr-") || language === "fr") {
-    return "\n\n[Diction & Articulation : Parle un français métropolitain clair, posé et bien articulé. Prononce distinctement chaque syllabe, les voyelles initiales (ex. « é- »), les voyelles nasales (« an/en/on/in ») et les prénoms (ex. « André ») sans jamais élider, avaler ni écraser de lettres.]";
+    return "\n\n[Voix & Diction : Parle un français métropolitain naturel, posé et fluide, en articulant nettement les mots sans précipitation et sans jamais répéter tes phrases.]";
   }
   return "";
 }
@@ -557,14 +585,18 @@ async function startServer() {
         language === "en"
           ? "You are a realistic, warm, and natural desktop AI companion. Reply concisely in English."
           : "Tu es un compagnon IA de bureau réaliste, bienveillant et naturel. Réponds de façon concise en français.";
+      const baseChatInstruction = ensureClockInInstruction(
+        systemInstruction || fallbackInstruction,
+        language
+      );
 
       const buildRequestConfig = (
         withNativeSearch: boolean,
         extraWebContext?: string
       ) => ({
         systemInstruction: extraWebContext
-          ? `${systemInstruction || fallbackInstruction}\n\n${extraWebContext}`
-          : systemInstruction || fallbackInstruction,
+          ? `${baseChatInstruction}\n\n${extraWebContext}`
+          : baseChatInstruction,
         thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
         ...(withNativeSearch ? { tools: [{ googleSearch: {} }] } : {}),
       });
@@ -622,7 +654,11 @@ async function startServer() {
               res.write(`data: ${JSON.stringify({ chunk: piece })}\n\n`);
             }
           }
-          return { fullText: fullText.trim(), sources, searchEntryPoint };
+          return {
+            fullText: deduplicateRepeatedSentences(fullText),
+            sources,
+            searchEntryPoint,
+          };
         };
 
         try {
@@ -762,7 +798,7 @@ async function startServer() {
       }
 
       res.json({
-        text: response.text?.trim() ?? "",
+        text: deduplicateRepeatedSentences(response.text ?? ""),
         sources,
         searchEntryPoint,
         webSearchNotice,
@@ -1073,8 +1109,12 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
           ? "\n\n[Live Screen Context: A fresh screenshot of the user's current screen is attached to this turn. Describe and use what you see directly, ignoring any earlier turn where screen sharing was unavailable.]"
           : "\n\n[Contexte écran en direct : Une capture fraîche de l'écran actuel de l'utilisateur est transmise avec ce tour. Décris et utilise directement ce que tu vois, en ignorant tout tour précédent où le partage n'était pas actif.]"
         : "";
+      const baseLiveChatInstruction = ensureClockInInstruction(
+        systemInstruction || fallbackInstruction,
+        language
+      );
       const effectiveInstruction =
-        (systemInstruction || fallbackInstruction) +
+        baseLiveChatInstruction +
         getServerAccentNote(chosenVoice, language) +
         screenContextNote;
 
@@ -1168,7 +1208,7 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
                     res.write(
                       `data: ${JSON.stringify({
                         done: true,
-                        text: fullTranscript.trim(),
+                        text: deduplicateRepeatedSentences(fullTranscript),
                         sources,
                         searchEntryPoint,
                       })}\n\n`
@@ -1187,7 +1227,7 @@ Extrais uniquement les NOUVEAUX faits durables et utiles sur l'utilisateur (pré
                       res.write(
                         `data: ${JSON.stringify({
                           done: true,
-                          text: fullTranscript.trim(),
+                          text: deduplicateRepeatedSentences(fullTranscript),
                           sources,
                           searchEntryPoint,
                         })}\n\n`
@@ -2093,6 +2133,8 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
 
     let webSearchMode: "off" | "native" | "function" = "off";
     let pendingUserText: string | null = null;
+    let clientTimeZone: string | undefined;
+    let clientUserLocation: { label?: string; timeZone?: string } | null = null;
 
     const sendToClient = (payload: Record<string, unknown>) => {
       if (clientWs.readyState === WebSocket.OPEN) {
@@ -2113,9 +2155,13 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
     };
 
     const getLiveToolsConfig = (mode: "off" | "native" | "function") => {
-      if (mode === "function")
-        return [{ functionDeclarations: [SEARCH_WEB_TOOL_DECLARATION] }];
-      return [];
+      const declarations: FunctionDeclaration[] = [
+        GET_CURRENT_TIME_TOOL_DECLARATION,
+      ];
+      if (mode === "function") {
+        declarations.push(SEARCH_WEB_TOOL_DECLARATION);
+      }
+      return [{ functionDeclarations: declarations }];
     };
 
     clientWs.on("message", async (rawData) => {
@@ -2127,6 +2173,8 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
           language?: "fr" | "en";
           webSearchEnabled?: boolean;
           proactiveModeEnabled?: boolean;
+          clientTimeZone?: string;
+          userLocation?: { label?: string; timeZone?: string } | null;
           enabled?: boolean;
           data?: string;
           text?: string;
@@ -2150,17 +2198,25 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
           currentSessionLang = sessionLang;
           const chosenVoice = resolveLiveVoiceName(msg.voiceName, sessionLang);
           currentSessionVoice = chosenVoice;
-          const baseLiveInstruction =
+          clientTimeZone =
+            typeof msg.clientTimeZone === "string" && msg.clientTimeZone.trim()
+              ? msg.clientTimeZone.trim()
+              : undefined;
+          clientUserLocation = msg.userLocation ?? null;
+
+          const baseLiveInstruction = ensureClockInInstruction(
             msg.systemInstruction ||
-            (sessionLang === "en"
-              ? "You are a realistic desktop AI companion. Reply naturally and concisely in English."
-              : "Tu es un compagnon IA de bureau réaliste. Réponds de manière naturelle et concise en français.");
+              (sessionLang === "en"
+                ? "You are a realistic desktop AI companion. Reply naturally and concisely in English."
+                : "Tu es un compagnon IA de bureau réaliste. Réponds de manière naturelle et concise en français."),
+            sessionLang,
+            clientTimeZone
+          );
           const liveSystemInstruction =
             baseLiveInstruction + getServerAccentNote(chosenVoice, sessionLang);
 
           // Separate Live audio from native googleSearch tool by using functionDeclarations
           webSearchMode = msg.webSearchEnabled ? "function" : "off";
-          let useNativeProactivity = Boolean(msg.proactiveModeEnabled);
           let readySent = false;
           let receivedModelOutput = false;
           let turnHadOutput = false;
@@ -2190,10 +2246,7 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
                 },
                 inputAudioTranscription: {},
                 outputAudioTranscription: {},
-                ...(useNativeProactivity
-                  ? { proactivity: { proactiveAudio: true, proactiveVideo: true } }
-                  : {}),
-                ...(tools.length > 0 ? { tools } : {}),
+                tools,
                 systemInstruction: liveSystemInstruction,
               },
               callbacks: {
@@ -2208,6 +2261,46 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
                     void (async () => {
                       const responses = await Promise.all(
                         toolCalls.map(async (call) => {
+                          if (call.name === "get_current_time") {
+                            const locArg = String(
+                              (call.args as { location?: unknown })?.location ?? ""
+                            ).trim();
+                            const syntheticFacts = clientUserLocation?.label
+                              ? [
+                                  `L'utilisateur vit à ${clientUserLocation.label} (${clientUserLocation.timeZone || ""}).`,
+                                ]
+                              : undefined;
+                            const resolved = await resolveTimeForLocationAsync(
+                              locArg,
+                              {
+                                language: currentSessionLang,
+                                facts: syntheticFacts,
+                                fallbackTimeZone:
+                                  clientUserLocation?.timeZone || clientTimeZone,
+                                fallbackLocationLabel: clientUserLocation?.label,
+                              }
+                            );
+                            return {
+                              id: call.id,
+                              name: call.name,
+                              response: {
+                                ok: resolved.ok,
+                                location: resolved.locationLabel,
+                                timeZone: resolved.timeZone,
+                                date: resolved.dateIso,
+                                time24: resolved.time24,
+                                utcOffset: resolved.utcOffset,
+                                formatted:
+                                  currentSessionLang === "en"
+                                    ? resolved.formattedEn
+                                    : resolved.formattedFr,
+                                isMultiZoneCountryDefault: Boolean(
+                                  resolved.isMultiZoneCountryDefault
+                                ),
+                                ...(resolved.error ? { error: resolved.error } : {}),
+                              },
+                            };
+                          }
                           if (call.name === "search_web") {
                             const query = String(
                               (call.args as { query?: unknown })?.query ?? ""
@@ -2323,15 +2416,6 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
                         sendToClient({
                           type: "audio",
                           data: part.inlineData.data,
-                        });
-                      }
-                      if (part.text) {
-                        receivedModelOutput = true;
-                        turnHadOutput = true;
-                        awaitingToolResponse = false;
-                        sendToClient({
-                          type: "modelText",
-                          text: part.text,
                         });
                       }
                     }
@@ -2513,28 +2597,28 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
               });
             } else {
               const rawInitMsg = extractErrorText(initErr).toLowerCase();
-              if (
-                useNativeProactivity &&
-                (rawInitMsg.includes("proactiv") ||
-                  rawInitMsg.includes("invalid_argument") ||
-                  rawInitMsg.includes("1007"))
-              ) {
-                useNativeProactivity = false;
-                await withRetry(() => connectLiveWithRetry(1), 2, 500);
+              const isSetupGlitch1011 =
+                rawInitMsg.includes("1011") ||
+                rawInitMsg.includes("before setup completed");
+              if (isSetupGlitch1011 && !isClosing) {
+                await new Promise((resolve) => setTimeout(resolve, 450));
+                await withRetry(() => connectLiveWithRetry(1), 2, 600);
               } else {
-                const isSetupGlitch1011 =
-                  rawInitMsg.includes("1011") ||
-                  rawInitMsg.includes("before setup completed");
-                if (isSetupGlitch1011 && !isClosing) {
-                  await new Promise((resolve) => setTimeout(resolve, 450));
-                  await withRetry(() => connectLiveWithRetry(1), 2, 600);
-                } else {
-                  throw initErr;
-                }
+                throw initErr;
               }
             }
           }
           notifyReady();
+          return;
+        }
+
+        if (msg.type === "setUserContext") {
+          if (typeof msg.clientTimeZone === "string" && msg.clientTimeZone.trim()) {
+            clientTimeZone = msg.clientTimeZone.trim();
+          }
+          if (msg.userLocation !== undefined) {
+            clientUserLocation = msg.userLocation ?? null;
+          }
           return;
         }
 
@@ -2544,8 +2628,11 @@ Rédige "message" en 1 à 2 phrases courtes, naturelles et chaleureuses en fran�
           try {
             liveSession.sendContextUpdate({
               systemInstruction:
-                msg.systemInstruction +
-                getServerAccentNote(currentSessionVoice, currentSessionLang),
+                ensureClockInInstruction(
+                  msg.systemInstruction,
+                  currentSessionLang,
+                  clientTimeZone
+                ) + getServerAccentNote(currentSessionVoice, currentSessionLang),
             });
           } catch {
             // Ignore if mid-call context update is unsupported
